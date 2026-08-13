@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Matrix Hub</string>
+    <string name="title_activity_main">Matrix Hub</string>
+    <string name="package_name">com.b20356.matrixhub</string>
+    <string name="custom_url_scheme">com.b20356.matrixhub</string>
+</resources>

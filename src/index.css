@@ -1,0 +1,36 @@
+@font-face {
+  font-family: 'LEDCounter7';
+  src: url('./assets/ledcounter7.ttf') format('truetype');
+}
+
+:root {
+  --safe-area-inset-top: env(safe-area-inset-top, 0px);
+  --safe-area-inset-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden; /* Impede "quicar" no iOS/Android */
+  font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  background-color: #11111b; /* Fundo padrão escuro */
+}
+
+/* Esconde barras de rolagem para um visual de App Nativo */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+input, button {
+  -webkit-appearance: none;
+  appearance: none;
+}
