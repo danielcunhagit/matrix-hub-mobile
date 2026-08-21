@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
-import { CloudSun, Newspaper, MessageSquare, Settings, Info, RefreshCw, Send, Trash2, Plus, Wifi, Plug, MapPin, Usb, Sun, Moon, Monitor, HelpCircle } from "lucide-react";
+import { CloudSun, Newspaper, MessageSquare, Settings, Info, RefreshCw, Send, Trash2, Plus, Wifi, Plug, MapPin, Sun, Moon, Monitor, HelpCircle, Bell } from "lucide-react";
 import { CapacitorHttp } from '@capacitor/core';
-import { ESPLoader } from "esptool-js";
+import { Preferences } from '@capacitor/preferences';
 
 // DECLARAÇÃO DOS PLUGINS NATIVOS
 declare let serial: any;
@@ -28,16 +28,33 @@ const globalStyles = `
   .no-scrollbar::-webkit-scrollbar { display: none; }
   .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 
+  /* ANIMAÇÃO GLOBAL PARA TODOS OS BOTÕES */
+  button { 
+    cursor: pointer; 
+    transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1), filter 0.15s ease, background-color 0.3s ease; 
+  }
+  button:active { 
+    transform: scale(0.92); 
+    filter: brightness(0.85); 
+  }
+
   @keyframes fadeSlideUp {
     from { opacity: 0; transform: translateY(20px) scale(0.98); }
     to { opacity: 1; transform: translateY(0) scale(1); }
   }
   .tab-anim { animation: fadeSlideUp 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
 
-  /* Animação da Tela de Abertura (Splash) */
-  @keyframes blinkDot {
-    0% { opacity: 0; transform: scale(0.5); }
-    100% { opacity: 1; transform: scale(1); box-shadow: 0 0 5px var(--accent); }
+  @keyframes ledPowerUp {
+    0%, 11% { opacity: 0; box-shadow: none; }
+    12%, 15% { opacity: 1; box-shadow: 0 0 6px var(--accent); }
+    16%, 37% { opacity: 0; box-shadow: none; }
+    38%, 43% { opacity: 1; box-shadow: 0 0 6px var(--accent); }
+    44%, 62% { opacity: 0; box-shadow: none; }
+    63%, 67% { opacity: 1; box-shadow: 0 0 6px var(--accent); }
+    68%, 81% { opacity: 0; box-shadow: none; }
+    82%, 87% { opacity: 1; box-shadow: 0 0 6px var(--accent); }
+    88%, 99% { opacity: 0; box-shadow: none; }
+    100% { opacity: 1; box-shadow: 0 0 5px var(--accent); }
   }
   @keyframes fadeOutSplash {
     from { opacity: 1; }
@@ -48,28 +65,18 @@ const globalStyles = `
     background-color: #11111b; z-index: 9999;
     display: flex; justify-content: center; align-items: center; 
     flex-direction: column;
-    animation: fadeOutSplash 0.5s ease 2.5s forwards; 
+    animation: fadeOutSplash 0.5s ease 2.9s forwards; 
   }
-  .led-text-container {
-    display: flex; gap: 8px; margin-bottom: 20px;
-  }
-  .led-letter {
-    display: grid; grid-template-columns: repeat(3, 8px); gap: 2px;
-  }
-  .led-dot {
-    width: 8px; height: 8px; border-radius: 50%;
-    background-color: var(--accent);
-    opacity: 0; 
-  }
+  .led-text-container { display: flex; gap: 8px; margin-bottom: 20px; }
+  .led-letter { display: grid; grid-template-columns: repeat(3, 8px); gap: 2px; }
+  .led-dot { width: 8px; height: 8px; border-radius: 50%; }
 
   input[type=range] { -webkit-appearance: none; width: 100%; background: transparent; margin: 10px 0; }
   input[type=range]:focus { outline: none; }
   input[type=range]::-webkit-slider-runnable-track { width: 100%; height: 6px; cursor: pointer; background: var(--borderInput); border-radius: 4px; transition: all 0.3s ease; }
   input[type=range]::-webkit-slider-thumb { height: 22px; width: 22px; border-radius: 50%; background: var(--accent); cursor: pointer; -webkit-appearance: none; margin-top: -8px; box-shadow: 0 4px 10px rgba(0,0,0,0.3); transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
-  input[type=range]::-webkit-slider-thumb:active { transform: scale(1.2); }
 `;
 
-// ALFABETO 3x5 PIXEL ART
 const LED_FONT: Record<string, number[]> = {
   'M': [1,0,1, 1,1,1, 1,0,1, 1,0,1, 1,0,1],
   'A': [1,1,1, 1,0,1, 1,1,1, 1,0,1, 1,0,1],
@@ -87,118 +94,6 @@ const THEMES = {
   light: { bgApp: "#f4f5f7", bgHeader: "#ffffff", bgCard: "#ffffff", bgCardInner: "#f9fafb", textMain: "#2d3142", textSub: "#4c4f69", textMuted: "#8c8fa1", accent: "#1e66f5", border: "#e5e7eb", borderInput: "#d1d5db", toggleOnBg: "#40a02b", toggleOffBg: "#d1d5db", toggleKnob: "#ffffff", success: "#40a02b", error: "#d20f39" }
 };
 
-// ==========================================
-// TRADUTOR: ESPTOOL-JS <---> CORDOVA SERIAL
-// ==========================================
-class CordovaTransport {
-  public leftOver = new Uint8Array(0);
-  private readBuffer: number[] = [];
-  private readResolver: ((value: Uint8Array) => void) | null = null;
-  private readBytesRequested: number = 0;
-  private readTimeout: any = null; 
-  public baudrate: number = 115200; 
-  public slipReaderEnabled: boolean = false; 
-
-  constructor() {
-    console.log("[DEBUG] Transporte Iniciado. Escutando porta...");
-    serial.registerReadCallback(
-      (data: any) => {
-        if (data && data.registerReadCallback) return;
-        let view: Uint8Array;
-        if (data instanceof ArrayBuffer) {
-          view = new Uint8Array(data);
-        } else if (typeof data === 'string') {
-          const bin = atob(data);
-          view = new Uint8Array(bin.length);
-          for(let i=0; i<bin.length; i++) view[i] = bin.charCodeAt(i);
-        } else if (data && typeof data === 'object') {
-          const arr = Object.values(data);
-          view = new Uint8Array(arr as number[]);
-        } else {
-          view = new Uint8Array(data);
-        }
-        if (view.length > 0) {
-          console.log("[DEBUG] RX (Recebido):", view.length, "bytes.");
-          for (let i = 0; i < view.length; i++) this.readBuffer.push(view[i]);
-          this.checkRead();
-        }
-      },
-      (err: any) => console.error("[DEBUG] Erro na leitura física:", err)
-    );
-  }
-
-  private checkRead() {
-    if (this.readResolver && this.readBuffer.length >= this.readBytesRequested) {
-      if (this.readTimeout) clearTimeout(this.readTimeout); 
-      const result = new Uint8Array(this.readBuffer.splice(0, this.readBuffer.length));
-      const resolver = this.readResolver;
-      this.readResolver = null;
-      resolver(result);
-    }
-  }
-
-  async connect(baudrate = 115200) { 
-    this.baudrate = baudrate;
-    console.log("[DEBUG] connect() chamado"); 
-  }
-  
-  async disconnect() { 
-    return new Promise((resolve) => serial.close(resolve, resolve)); 
-  }
-
-  async write(data: Uint8Array) {
-    console.log("[DEBUG] TX (Enviado):", data.length, "bytes.");
-    return new Promise<void>((resolve, reject) => {
-      let hexString = '';
-      for (let i = 0; i < data.length; i++) {
-        let hex = data[i].toString(16);
-        if (hex.length < 2) hex = '0' + hex;
-        hexString += hex;
-      }
-      serial.writeHex(hexString, resolve, reject);
-    });
-  }
-
-  async read(timeout = 5000, minData = 1): Promise<Uint8Array> {
-    return new Promise((resolve) => {
-      this.readBytesRequested = minData;
-      this.readResolver = resolve;
-      if (this.readTimeout) clearTimeout(this.readTimeout);
-      this.readTimeout = setTimeout(() => {
-        if (this.readResolver) {
-          const result = new Uint8Array(this.readBuffer.splice(0, this.readBuffer.length));
-          this.readResolver = null;
-          resolve(result);
-        }
-      }, timeout);
-      this.checkRead();
-    });
-  }
-
-  // --- Retornamos os comandos para chamada simples (O segredo estará no ESPLoader abaixo) ---
-  async setDTR(state: boolean) {
-    return new Promise<void>(resolve => cordova.exec(resolve, resolve, "Serial", "setControlLines", [{ opts: { dtr: state } }]));
-  }
-
-  async setRTS(state: boolean) {
-    return new Promise<void>(resolve => cordova.exec(resolve, resolve, "Serial", "setControlLines", [{ opts: { rts: state } }]));
-  }
-
-  getInfo() { return "Cordova USB Serial"; }
-  getPid() { return 0x7523; }
-  getVid() { return 0x1A86; }
-  get device() { return { vendorId: 0x1A86, productId: 0x7523 }; }
-  async readLoop() {}
-  async waitForUnlock(_timeout: number) { return Promise.resolve(); }
-  peek() { return new Uint8Array(this.readBuffer); }
-  flushInput() { this.readBuffer = []; this.leftOver = new Uint8Array(0); }
-  clearReadBuffer() { this.flushInput(); }
-  async flushOutput() {}
-  inWaiting() { return this.readBuffer.length; }
-  trace(_msg: string) {}
-}
-
-// Relógios
 const CLOCK_ICONS = [
   { id: "relogio", name: "Analógico", pixels: [0x1C,0x22,0x41,0x4F,0x41,0x22,0x1C,0x00] },
   { id: "tetris", name: "Tetris", pixels: [0x00, 0x00, 0x06, 0x0C, 0x00, 0x04, 0x14, 0xDE] },
@@ -229,7 +124,8 @@ const defaultConfig = {
   weather: { enabled: false, apiKey: "", cityQuery: "", cityNameOnly: "", lat: "", lon: "", showCity: true, showTemp: true, showDesc: true, showMinMax: true },
   news: { enabled: false, source: "g1", newsUpdateInterval: 30 },
   phrases: { enabled: false, list: [] as Phrase[], randomOrder: false },
-  greetings: { bomDia: { enabled: false, text: "" }, boaTarde: { enabled: false, text: "" }, boaNoite: { enabled: false, text: "" } }
+  greetings: { bomDia: { enabled: false, text: "" }, boaTarde: { enabled: false, text: "" }, boaNoite: { enabled: false, text: "" } },
+  notif: { enabled: false, apps: { "com.whatsapp": false } }
 };
 
 export default function App() {
@@ -240,22 +136,18 @@ export default function App() {
   const [newPhrase, setNewPhrase] = useState("");
   const [showSplash, setShowSplash] = useState(true);
 
-  // NOVOS ESTADOS PARA V1.0.0
-  const [showTutorial, setShowTutorial] = useState(() => !localStorage.getItem("matrix_mobile_config")); // Abre se for a primeira vez
+  const [showTutorial, setShowTutorial] = useState(() => !localStorage.getItem("matrix_mobile_config")); 
   const [showTechStack, setShowTechStack] = useState(false);
   const [showDevProfile, setShowDevProfile] = useState(false);
-  const [showWeatherHelp, setShowWeatherHelp] = useState(false); // Modal da API Key
+  const [showWeatherHelp, setShowWeatherHelp] = useState(false); 
+  const [showChangelog, setShowChangelog] = useState(false); // NOVO: Janela da Versão 1.1.0
   const [taskLog, setTaskLog] = useState("");
+  const [isScrolled, setIsScrolled] = useState(false); 
 
   const [updateState, setUpdateState] = useState<{
     show: boolean; type: 'checking' | 'available' | 'success' | 'up-to-date' | 'error';
     version: string; notes: string; downloadUrl: string;
   }>({ show: false, type: 'checking', version: '', notes: '', downloadUrl: '' });
-
-  const [flashState, setFlashState] = useState<{
-    show: boolean; step: 'idle' | 'connecting' | 'flashing' | 'success' | 'error';
-    progress: number; log: string;
-  }>({ show: false, step: 'idle', progress: 0, log: 'Aguardando conexão OTG...' });
 
   const getSystemTheme = () => window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   const [themePref, setThemePref] = useState<'system'|'dark'|'light'>(() => (localStorage.getItem("matrix_theme_pref") as any) || 'system');
@@ -286,18 +178,26 @@ export default function App() {
 
   useEffect(() => {
     if (showSplash) {
-      const timer = setTimeout(() => setShowSplash(false), 2800);
+      const timer = setTimeout(() => setShowSplash(false), 3400);
       return () => clearTimeout(timer);
     }
   }, [showSplash]); 
 
   useEffect(() => {
     localStorage.setItem("matrix_mobile_config", JSON.stringify(config));
+    
+    Preferences.set({ key: 'matrix_ip', value: config.ip });
+    Preferences.set({ key: 'matrix_theme', value: activeTheme });
+    Preferences.set({ key: 'matrix_notif_enabled', value: config.notif.enabled ? "true" : "false" });
+    Object.entries(config.notif.apps).forEach(([pkg, isEnabled]) => {
+      Preferences.set({ key: `matrix_notif_${pkg}`, value: isEnabled ? "true" : "false" });
+    });
+
     if (connStatus === 'success') {
       const timeoutId = setTimeout(() => handleSyncToMatrix(), 800);
       return () => clearTimeout(timeoutId);
     }
-  }, [config, connStatus]);
+  }, [config, connStatus, newsPreview, activeTheme]);
 
   useEffect(() => { if (config.ip) handleTestConnection(); }, []);
 
@@ -312,7 +212,7 @@ export default function App() {
       if (res.status === 200) { 
         setConnStatus('success'); 
         setTaskLog("Conectado com sucesso!");
-        setTimeout(() => setTaskLog(""), 3000); // Apaga após 3 seg
+        setTimeout(() => setTaskLog(""), 3000);
       }
       else { 
         setConnStatus('error'); 
@@ -327,10 +227,12 @@ export default function App() {
   const handleSyncToMatrix = async () => {
     if (connStatus !== 'success') return;
     setTaskLog("Sincronizando configurações...");
-    // ... payload continua igual ...
     const payload = {
       mode: "config", cycleDuration: config.general.cycleInterval, weatherEnabled: config.weather.enabled, newsEnabled: config.news.enabled, newsInterval: config.news.newsUpdateInterval, apiKey: config.weather.apiKey, lat: config.weather.lat, lon: config.weather.lon, cityName: config.weather.cityNameOnly, showCity: config.weather.showCity, showTemp: config.weather.showTemp, showDesc: config.weather.showDesc, showMinMax: config.weather.showMinMax, clockSlide: config.general.clockSlide, showSeconds: config.general.showSeconds, scrollSpeed: config.general.scrollSpeed, clockIcon: config.general.clockIcon, utcOffset: (new Date().getTimezoneOffset()) * -60, greetings: config.greetings, phrasesEnabled: config.phrases.enabled, randomPhrases: config.phrases.randomOrder,
       phrase1: config.phrases.list[0] ? removeAcentos(config.phrases.list[0].text).toUpperCase() : "", phrase2: config.phrases.list[1] ? removeAcentos(config.phrases.list[1].text).toUpperCase() : "", phrase3: config.phrases.list[2] ? removeAcentos(config.phrases.list[2].text).toUpperCase() : "", phrase4: config.phrases.list[3] ? removeAcentos(config.phrases.list[3].text).toUpperCase() : "", phrase5: config.phrases.list[4] ? removeAcentos(config.phrases.list[4].text).toUpperCase() : "",
+      news1: newsPreview[0] ? "NOTICIA: " + removeAcentos(newsPreview[0]).toUpperCase() : "",
+      news2: newsPreview[1] ? "NOTICIA: " + removeAcentos(newsPreview[1]).toUpperCase() : "",
+      news3: newsPreview[2] ? "NOTICIA: " + removeAcentos(newsPreview[2]).toUpperCase() : "",
     };
     try { 
       await CapacitorHttp.post({ url: `http://${config.ip}/api/message`, headers: { "Content-Type": "application/json" }, data: payload }); 
@@ -350,12 +252,8 @@ export default function App() {
   useEffect(() => {
     const checkUpdateSilently = async () => {
       try {
-        // Versão atual do aplicativo
-        const currentVersion = "1.0.0"; 
-        
-        // Link real da API do GitHub
+        const currentVersion = "1.1.0"; 
         const githubApiUrl = "https://api.github.com/repos/danielcunhagit/matrix-hub-mobile/releases/latest";
-        
         const response = await CapacitorHttp.get({ url: githubApiUrl });
         
         if (response.status === 200 && response.data) {
@@ -365,7 +263,6 @@ export default function App() {
                               ? response.data.assets[0].browser_download_url 
                               : response.data.html_url;
 
-          // Se a versão for maior/diferente da 1.0.0, exibe o modal
           if (latestVersion !== currentVersion) {
             setUpdateState({ 
               show: true, 
@@ -376,12 +273,9 @@ export default function App() {
             });
           }
         }
-      } catch (error) {
-        // Falha silenciosa: Repositório não encontrado ou sem internet. O App inicia normalmente.
-      }
+      } catch (error) { }
     };
     
-    // Dá 5 segundos de fôlego para não travar a abertura inicial do App
     const timer = setTimeout(checkUpdateSilently, 5000);
     return () => clearTimeout(timer);
   }, []); 
@@ -389,136 +283,6 @@ export default function App() {
   const handleStartDownload = () => {
     window.open(updateState.downloadUrl, '_blank');
     setUpdateState({ show: true, type: 'success', version: '', notes: '', downloadUrl: '' });
-  };
-
-  // INÍCIO DO PROCESSO DE GRAVAÇÃO OTG (CONEXÃO FÍSICA) - COM DEBUG
-  const handleStartFlash = async () => {
-    console.log("[DEBUG] handleStartFlash clicado!");
-    setFlashState(prev => ({ ...prev, step: 'connecting', log: 'Carregando firmware interno...', progress: 2 }));
-    
-    let firmwareBuffer: ArrayBuffer;
-    try {
-      const response = await fetch('/MatrixHub.bin');
-      if (!response.ok) throw new Error("Arquivo não encontrado.");
-      firmwareBuffer = await response.arrayBuffer();
-    } catch (err: any) {
-      setFlashState({ show: true, step: 'error', progress: 0, log: `Erro interno: ${err.message}` });
-      return;
-    }
-
-    setFlashState(prev => ({ ...prev, log: `Firmware lido. Solicitando USB...`, progress: 5 }));
-
-    if (typeof serial === 'undefined') {
-      setFlashState({ show: true, step: 'error', progress: 0, log: 'Driver nativo ausente. Teste via cabo OTG.' });
-      return;
-    }
-
-    // 1. O Android pede acesso ao hardware
-    serial.requestPermission(
-      { baudRate: 115200 },
-      () => {
-        setFlashState(prev => ({ ...prev, log: 'Permissão concedida. Abrindo porta...', progress: 15 }));
-        
-        // 2. Abre a comporta
-        serial.open(
-          { baudRate: 115200, dtr: false, rts: false },
-          async () => {
-            setFlashState(prev => ({ ...prev, step: 'flashing', log: 'Hardware pronto! Iniciando ESPLoader...', progress: 25 }));
-            
-            try {
-              console.log("[DEBUG] Convertendo arquivo em blocos...");
-              // Converte o arquivo binário de forma otimizada
-              let binaryStr = '';
-              const bytes = new Uint8Array(firmwareBuffer);
-              const chunkSize = 8192;
-              for (let i = 0; i < bytes.length; i += chunkSize) {
-                binaryStr += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize)));
-              }
-              
-              const fileArray = [{ data: binaryStr, address: 0x0000 }];
-              
-              console.log("[DEBUG] Instanciando Transport e ESPLoader...");
-              const transport = new CordovaTransport();
-              
-              const esploader = new ESPLoader({
-                transport,
-                baudrate: 115200,
-                syncTimeout: 2000, // Dá 2 segundos de tolerância para o cabo OTG
-                terminal: {
-                  clean: () => {},
-                  writeLine: (data: string) => {
-                    console.log("[ESPTOOL]:", data);
-                    if(data.includes("Writing") || data.includes("Erasing") || data.includes("Compressed")) {
-                       setFlashState(prev => ({ ...prev, log: data.substring(0, 45) + "..." }));
-                    } else if (data.length > 3) {
-                       setFlashState(prev => ({ ...prev, log: data.substring(0, 45) }));
-                    }
-                  },
-                  write: (_data: string) => {}
-                },
-                // ===============================================
-                // MODO OURO (v4.0)
-                // ===============================================
-                resetConstructors: {
-                  classicReset: (_transport: any, _resetDelay: number) => {
-                    return {
-                      reset: async () => {
-                        console.log("[DEBUG 4.0] Enviando ordem de reset para o Java...");
-                        
-                        // 1. Executa a coreografia nativa sem travar o JS
-                        await new Promise<void>((resolve, reject) => {
-                          cordova.exec(resolve, reject, "Serial", "resetBoard", [{ opts: {} }]);
-                        });
-
-                        console.log("[DEBUG 4.0] Placa reiniciada. Aguardando 1.5s para a poeira baixar...");
-                        
-                        // 2. Aguarda a placa mandar todo o texto de boot (1.5 segundos garantidos)
-                        await new Promise(r => setTimeout(r, 1500));
-                        
-                        // 3. Joga o lixo de boot fora do buffer
-                        _transport.flushInput(); 
-                        
-                        console.log("[DEBUG 4.0] Buffer JS limpo! Sincronizando...");
-                      }
-                    };
-                  }
-                }
-              } as any);
-
-              setFlashState(prev => ({ ...prev, log: 'Conectando ao chip CH340...', progress: 30 }));
-              console.log("[DEBUG] Chamando esploader.main()");
-              await esploader.main();
-              
-              console.log("[DEBUG] main() finalizado. Apagando flash...");
-              setFlashState(prev => ({ ...prev, log: 'Limpando memória Flash...', progress: 35 }));
-              
-              // @ts-ignore
-              await esploader.write_flash(
-                fileArray,
-                'keep', 'keep', 'keep', false, true,
-                (_fileIndex: number, written: number, total: number) => {
-                  const pct = Math.round((written / total) * 100);
-                  const overall = 35 + Math.round(pct * 0.65); 
-                  setFlashState(prev => ({ ...prev, progress: overall, log: `Enviando bytes... ${pct}%` }));
-                }
-              );
-
-              console.log("[DEBUG] Gravação concluída. Reiniciando...");
-              // 4. Limpa os pinos e reinicia a placa
-              await transport.setDTR(false);
-              await transport.setRTS(false);
-              setFlashState({ show: true, step: 'success', progress: 100, log: 'Firmware gravado com sucesso!' });
-
-            } catch (err: any) {
-              console.error("[DEBUG] Ocorreu um erro no bloco de Flash:", err);
-              setFlashState({ show: true, step: 'error', progress: 0, log: `Erro na gravação: ${err.message || err}` });
-            }
-          },
-          (err: any) => setFlashState({ show: true, step: 'error', progress: 0, log: `Falha ao abrir porta: ${err}` })
-        );
-      },
-      (err: any) => setFlashState({ show: true, step: 'error', progress: 0, log: `Acesso negado: ${err}` })
-    );
   };
 
   const handleCitySearch = async (query: string) => {
@@ -544,7 +308,7 @@ export default function App() {
         if (response.status === 200 && response.data?.items) {
           setNewsPreview(response.data.items.slice(0, 3).map((i: any) => i.title));
         }
-      } catch (err) { console.error("Falha ao carregar preview das notícias", err); }
+      } catch (err) {}
     };
     
     fetchNewsPreview(); 
@@ -574,6 +338,15 @@ export default function App() {
     </div>
   );
 
+  const TAB_INFO: Record<string, { title: string, subtitle: string }> = {
+    weather: { title: "Clima", subtitle: "Informações climáticas em tempo real." },
+    news: { title: "Notícias", subtitle: "Exiba as últimas 3 manchetes do portal G1." },
+    phrases: { title: "Mensagens", subtitle: "Saudações e playlist de avisos." },
+    notifications: { title: "Notificações", subtitle: "Espelhe os alertas do celular no letreiro." },
+    settings: { title: "Ajustes Visuais", subtitle: "Ajuste o comportamento visual e o sistema." },
+    about: { title: "Sobre o Matrix Hub", subtitle: "Orquestrador Executivo IoT" }
+  };
+
   return (
     <>
       <style>{globalStyles}</style>
@@ -582,49 +355,54 @@ export default function App() {
       {showSplash && (
         <div className="splash-screen" style={{ backgroundColor: t.bgApp }}>
           <div style={{ display: "flex", gap: "15px" }}>
-            {/* Escreve MATRIX */}
             {['M','A','T','R','I','X'].map((char, charIdx) => (
               <div key={charIdx} className="led-letter">
                 {LED_FONT[char].map((dot, dotIdx) => (
-                  <div key={dotIdx} className="led-dot" style={{ 
-                    backgroundColor: dot ? t.accent : 'transparent',
-                    animation: dot ? `blinkDot 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) ${charIdx * 0.15 + dotIdx * 0.02}s forwards` : 'none' 
-                  }} />
+                  <div key={dotIdx} className="led-dot" style={{ backgroundColor: dot ? t.accent : 'transparent', opacity: 0, animation: dot ? `ledPowerUp ${0.5 + ((charIdx * 17 + dotIdx * 23) % 15) / 10}s forwards` : 'none' }} />
                 ))}
               </div>
             ))}
           </div>
           <div style={{ display: "flex", gap: "15px", marginTop: "15px" }}>
-            {/* Escreve HUB com atraso */}
             {['H','U','B'].map((char, charIdx) => (
               <div key={charIdx} className="led-letter">
                 {LED_FONT[char].map((dot, dotIdx) => (
-                  <div key={dotIdx} className="led-dot" style={{ 
-                    backgroundColor: dot ? t.accent : 'transparent',
-                    animation: dot ? `blinkDot 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) ${1 + charIdx * 0.15 + dotIdx * 0.02}s forwards` : 'none' 
-                  }} />
+                  <div key={dotIdx} className="led-dot" style={{ backgroundColor: dot ? t.accent : 'transparent', opacity: 0, animation: dot ? `ledPowerUp ${0.5 + ((charIdx * 11 + dotIdx * 19) % 15) / 10}s forwards` : 'none' }} />
                 ))}
               </div>
             ))}
           </div>
-          <div style={{ marginTop: "40px", fontSize: "12px", color: t.textMuted, fontWeight: "bold", opacity: 0, animation: "blinkDot 0.5s 2s forwards" }}>
-            Iniciando Orquestrador...
-          </div>
+          <div style={{ marginTop: "40px", fontSize: "12px", color: t.textMuted, fontWeight: "bold" }}>Iniciando Orquestrador...</div>
         </div>
       )}
 
       <div style={{ display: "flex", flexDirection: "column", height: "100vh", backgroundColor: t.bgApp, color: t.textMain }}>
         {/* HEADER MODERNO */}
-        <div style={{ paddingTop: "env(safe-area-inset-top)", backgroundColor: t.bgHeader, zIndex: 10, boxShadow: `0 4px 20px rgba(0,0,0,0.05)`, paddingBottom: "15px", borderRadius: "0 0 20px 20px" }}>
+        <div style={{ paddingTop: "env(safe-area-inset-top)", backgroundColor: t.bgHeader, zIndex: 10, boxShadow: `0 4px 20px rgba(0,0,0,0.05)`, paddingBottom: "15px", borderRadius: "0 0 20px 20px", position: "relative" }}>
           <div style={{ padding: "20px 20px 0 20px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ width: "70px" }}></div> {/* Espaçador fantasma para centralizar o texto perfeitamente */}
             
-            <h2 onClick={() => setShowSplash(true)} style={{ margin: 0, fontSize: "22px", color: t.accent, fontWeight: "800", letterSpacing: "-0.5px", cursor: "pointer", textShadow: `0 0 10px ${t.accent}40` }}>
-              MATRIX HUB
-            </h2>
+            {/* NOVO BOTÃO SOBRE (No topo esquerdo) */}
+            <button 
+              onClick={() => setActiveTab("about")} 
+              style={{ width: isScrolled ? "32px" : "70px", height: "32px", display: "flex", alignItems: "center", justifyContent: "flex-start", background: "transparent", border: "none", color: activeTab === "about" ? t.accent : t.textMuted, transition: "all 0.3s ease", padding: 0 }}
+            >
+              <Info size={22} style={{ minWidth: "22px" }} />
+            </button>
             
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: connStatus === 'success' ? t.success : t.textMuted, fontWeight: "700", backgroundColor: `${connStatus === 'success' ? t.success : t.textMuted}15`, padding: "6px 12px", borderRadius: "20px", width: "70px", justifyContent: "center" }}>
-              <Wifi size={14} /> {connStatus === 'success' ? "Online" : "Offline"}
+            <div onClick={() => setShowSplash(true)} style={{ position: "relative", height: "30px", display: "flex", justifyContent: "center", alignItems: "center", flex: 1, cursor: "pointer", overflow: "hidden" }}>
+              <h2 style={{ position: "absolute", margin: 0, fontSize: "22px", color: t.accent, fontWeight: "800", letterSpacing: "-0.5px", textShadow: `0 0 10px ${t.accent}40`, opacity: isScrolled ? 0 : 1, transform: isScrolled ? "translateY(-25px)" : "translateY(0)", transition: "all 0.3s cubic-bezier(0.16, 1, 0.3, 1)" }}>
+                MATRIX HUB
+              </h2>
+              <h2 style={{ position: "absolute", margin: 0, fontSize: "18px", color: t.accent, fontWeight: "800", textTransform: "uppercase", letterSpacing: "1px", textShadow: `0 0 10px ${t.accent}40`, opacity: isScrolled ? 1 : 0, transform: isScrolled ? "translateY(0)" : "translateY(25px)", transition: "all 0.3s cubic-bezier(0.16, 1, 0.3, 1)" }}>
+                {TAB_INFO[activeTab].title}
+              </h2>
+            </div>
+            
+            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: connStatus === 'success' ? t.success : t.textMuted, fontWeight: "700", backgroundColor: `${connStatus === 'success' ? t.success : t.textMuted}15`, padding: "6px", borderRadius: "20px", width: isScrolled ? "32px" : "70px", justifyContent: "center", transition: "all 0.3s ease", overflow: "hidden" }}>
+              <Wifi size={14} style={{ minWidth: "14px" }} /> 
+              <span style={{ display: isScrolled ? "none" : "block", whiteSpace: "nowrap" }}>
+                {connStatus === 'success' ? "Online" : "Offline"}
+              </span>
             </div>
           </div>
 
@@ -642,9 +420,7 @@ export default function App() {
                 if(connStatus === 'success') { setConnStatus('idle'); setTaskLog("Desconectado manualmente."); setTimeout(() => setTaskLog(""), 3000); }
                 else handleTestConnection();
               }} 
-              style={{ padding: "0 18px", backgroundColor: connStatus === 'success' ? t.success : t.accent, color: "#fff", border: "none", borderRadius: "12px", boxShadow: `0 4px 15px ${connStatus === 'success' ? t.success : t.accent}40`, transition: "transform 0.1s" }} 
-              onTouchStart={(e:any) => e.currentTarget.style.transform = "scale(0.95)"}
-              onTouchEnd={(e:any) => e.currentTarget.style.transform = "scale(1)"}
+              style={{ padding: "0 18px", backgroundColor: connStatus === 'success' ? t.success : t.accent, color: "#fff", border: "none", borderRadius: "12px", boxShadow: `0 4px 15px ${connStatus === 'success' ? t.success : t.accent}40` }} 
             >
               {connStatus === 'testing' ? <RefreshCw size={20} className="animate-spin" /> : connStatus === 'success' ? <Plug size={20} /> : <Wifi size={20} />}
             </button>
@@ -656,22 +432,30 @@ export default function App() {
         </div>
 
         {/* ÁREA COM ROLAGEM */}
-        <div className="no-scrollbar" style={{ flex: 1, overflowY: "auto", padding: "20px", paddingBottom: "100px" }}>
+        <div className="no-scrollbar" 
+             onScroll={(e) => setIsScrolled((e.target as HTMLDivElement).scrollTop > 45)}
+             style={{ flex: 1, overflowY: "auto", padding: "20px", paddingBottom: "100px", position: "relative", display: "flex", flexDirection: "column" }}>
           
+          <div style={{ textAlign: "center", flexShrink: 0 }}>
+            <h1 style={{ fontSize: "26px", margin: "0 0 15px 0", color: t.textMain, fontWeight: "800", opacity: isScrolled ? 0 : 1, transform: isScrolled ? "scale(0.95)" : "scale(1)", transition: "all 0.3s ease" }}>
+              {TAB_INFO[activeTab].title}
+            </h1>
+          </div>
+          <div style={{ position: "sticky", top: "-21px", zIndex: 20, backgroundColor: isScrolled ? `${t.bgHeader}F2` : "transparent", backdropFilter: isScrolled ? "blur(10px)" : "none", margin: "-10px -20px 20px -20px", padding: "10px 20px", borderBottom: isScrolled ? `1px solid ${t.border}` : "1px solid transparent", transition: "all 0.3s ease", textAlign: "center" }}>
+            <p style={{ color: t.textSub, fontSize: "13px", margin: 0, fontWeight: isScrolled ? "700" : "400", transition: "all 0.3s ease" }}>
+              {TAB_INFO[activeTab].subtitle}
+            </p>
+          </div>
+
           {activeTab === "weather" && (
             <div className="tab-anim" key="weather">
-              <div style={{ textAlign: "center", marginBottom: "20px" }}>
-                <h1 style={{ fontSize: "26px", margin: "0 0 5px 0", color: t.textMain, fontWeight: "800" }}>Clima</h1>
-                <p style={{ color: t.textSub, fontSize: "13px", margin: 0 }}>Informações climáticas em tempo real.</p>
-              </div>
-              
               <Toggle label="Habilitar Módulo de Clima" checked={config.weather.enabled} onChange={(v:any) => setConfig({...config, weather: {...config.weather, enabled: v}})} />
               
               {config.weather.enabled && (
                 <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", marginTop: "15px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
                     <label style={{ fontSize: "11px", color: t.textMuted, fontWeight: "700", margin: 0 }}>API KEY OPENWEATHERMAP</label>
-                    <button onClick={() => setShowWeatherHelp(true)} style={{ background: "transparent", border: "none", color: t.accent, padding: 0, cursor: "pointer", display: "flex" }}>
+                    <button onClick={() => setShowWeatherHelp(true)} style={{ background: "transparent", border: "none", color: t.accent, padding: 0, display: "flex" }}>
                       <HelpCircle size={16} />
                     </button>
                   </div>
@@ -705,13 +489,7 @@ export default function App() {
 
           {activeTab === "news" && (
             <div className="tab-anim" key="news">
-              <div style={{ textAlign: "center", marginBottom: "20px" }}>
-                <h1 style={{ fontSize: "26px", margin: "0 0 5px 0", color: t.textMain, fontWeight: "800" }}>Notícias</h1>
-                <p style={{ color: t.textSub, fontSize: "13px", margin: 0 }}>Exiba as últimas 3 manchetes do portal G1.</p>
-              </div>
-
               <Toggle label="Habilitar Manchetes" checked={config.news.enabled} onChange={(v:any) => setConfig({...config, news: {...config.news, enabled: v}})} />
-              
               {config.news.enabled && (
                 <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", marginTop: "15px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                   <label style={{ display: "block", fontSize: "11px", color: t.textMuted, fontWeight: "700", marginBottom: "5px" }}>INTERVALO DE BUSCA (MINUTOS)</label>
@@ -735,81 +513,62 @@ export default function App() {
 
           {activeTab === "phrases" && (
             <div className="tab-anim" key="phrases">
-               <div style={{ textAlign: "center", marginBottom: "20px" }}>
-                 <h1 style={{ fontSize: "26px", margin: "0 0 5px 0", color: t.textMain, fontWeight: "800" }}>Mensagens</h1>
-                 <p style={{ color: t.textSub, fontSize: "13px", margin: 0 }}>Saudações e playlist de avisos.</p>
-               </div>
 
-              {/* WIDGET: MENSAGEM EXPRESSA */}
+              {/* WIDGET: DISPARO RÁPIDO LIMPO E MAIOR */}
               <div style={{ backgroundColor: t.bgCard, padding: "18px", borderRadius: "16px", marginBottom: "20px", border: `2px solid ${t.accent}40`, boxShadow: `0 8px 20px rgba(0,0,0,0.05)` }}>
-                 <h3 style={{ fontSize: "12px", color: t.accent, margin: "0 0 12px 0", fontWeight: "800", display: "flex", alignItems: "center", gap: "6px" }}><Send size={15}/> WIDGET: DISPARO RÁPIDO</h3>
-                 
-                 <div style={{ display: "flex", gap: "8px", marginBottom: config.phrases.list.length > 0 ? "15px" : "0" }}>
-                    <input type="text" id="expressMsg" placeholder="Enviar alerta urgente agora..." style={{ flex: 1, padding: "12px", borderRadius: "10px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14px", outline: "none", boxShadow: "inset 0 2px 4px rgba(0,0,0,0.02)" }} />
+                 <h3 style={{ fontSize: "12px", color: t.accent, margin: "0 0 12px 0", fontWeight: "800", display: "flex", alignItems: "center", gap: "6px" }}><Send size={15}/> DISPARO RÁPIDO</h3>
+                 <div style={{ display: "flex", gap: "8px" }}>
+                    <input type="text" id="expressMsg" placeholder="Enviar alerta urgente agora..." style={{ flex: 1, padding: "16px", borderRadius: "10px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14px", outline: "none", boxShadow: "inset 0 2px 4px rgba(0,0,0,0.02)" }} />
                     <button onClick={() => {
                         const input = document.getElementById('expressMsg') as HTMLInputElement;
                         if(input.value) { handleSendImmediate(input.value); input.value = ""; }
                       }} 
-                      style={{ padding: "0 18px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", boxShadow: `0 4px 10px ${t.accent}40`, transition: "transform 0.1s" }}
-                      onTouchStart={(e:any) => e.currentTarget.style.transform = "scale(0.95)"}
-                      onTouchEnd={(e:any) => e.currentTarget.style.transform = "scale(1)"}
+                      style={{ padding: "0 20px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", boxShadow: `0 4px 10px ${t.accent}40` }}
                     >
                       <Send size={18} />
                     </button>
                  </div>
-
-                 {/* Botões rápidos das frases cadastradas */}
-                 {config.phrases.list.length > 0 && (
-                   <div>
-                     <p style={{ fontSize: "10px", color: t.textMuted, fontWeight: "700", textTransform: "uppercase", marginBottom: "10px", borderTop: `1px solid ${t.borderInput}`, paddingTop: "12px" }}>Atalhos Salvos</p>
-                     <div className="no-scrollbar" style={{ display: "flex", gap: "10px", overflowX: "auto", paddingBottom: "5px" }}>
-                       {config.phrases.list.map(phrase => (
-                         <button 
-                           key={phrase.id} 
-                           onClick={() => handleSendImmediate(phrase.text)}
-                           style={{ whiteSpace: "nowrap", padding: "10px 14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "20px", fontSize: "12px", fontWeight: "600", display: "flex", alignItems: "center", gap: "6px", transition: "all 0.2s" }}
-                           onTouchStart={(e:any) => e.currentTarget.style.transform = "scale(0.95)"}
-                           onTouchEnd={(e:any) => e.currentTarget.style.transform = "scale(1)"}
-                         >
-                           <MessageSquare size={14} color={t.accent} /> {phrase.text}
-                         </button>
-                       ))}
-                     </div>
-                   </div>
-                 )}
               </div>
 
-              {/* PLAYLIST CUSTOMIZADA (AGORA EM CIMA) */}
+              {/* PLAYLIST CUSTOMIZADA MAIOR E EDITÁVEL */}
               <Toggle label="Ativar Playlist Customizada" checked={config.phrases.enabled} onChange={(v:any) => setConfig({...config, phrases: {...config.phrases, enabled: v}})} />
               {config.phrases.enabled && (
                 <div style={{ backgroundColor: t.bgCard, padding: "15px", borderRadius: "16px", marginTop: "10px", marginBottom: "20px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                   <Toggle label="Sorteio Aleatório" checked={config.phrases.randomOrder} onChange={(v:any) => setConfig({...config, phrases: {...config.phrases, randomOrder: v}})} />
                   
                   <div style={{ display: "flex", gap: "8px", margin: "15px 0" }}>
-                    <input type="text" value={newPhrase} onChange={(e) => setNewPhrase(e.target.value)} placeholder="Nova mensagem..." style={{ flex: 1, padding: "10px", borderRadius: "8px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "13px", outline: "none" }} />
-                    <button onClick={() => { if(newPhrase.trim() && config.phrases.list.length < 5) { setConfig({ ...config, phrases: { ...config.phrases, list: [...config.phrases.list, { id: Date.now().toString(), text: newPhrase.trim() }] } }); setNewPhrase(""); } }} style={{ padding: "0 15px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "8px" }}><Plus size={18} /></button>
+                    <input type="text" value={newPhrase} onChange={(e) => setNewPhrase(e.target.value)} placeholder="Nova mensagem..." style={{ flex: 1, padding: "16px", borderRadius: "10px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14px", outline: "none" }} />
+                    <button onClick={() => { if(newPhrase.trim() && config.phrases.list.length < 5) { setConfig({ ...config, phrases: { ...config.phrases, list: [...config.phrases.list, { id: Date.now().toString(), text: newPhrase.trim() }] } }); setNewPhrase(""); } }} style={{ padding: "0 18px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px" }}><Plus size={20} /></button>
                   </div>
                   
                   <p style={{ fontSize: "11px", color: t.textMuted, margin: "0 0 10px 0" }}>{config.phrases.list.length}/5 Mensagens Gravadas</p>
                   
                   {config.phrases.list.map((phrase, idx) => (
-                    <div key={phrase.id} style={{ display: "flex", alignItems: "center", padding: "8px 12px", backgroundColor: t.bgCardInner, borderRadius: "8px", marginBottom: "6px", border: `1px solid ${t.borderInput}` }}>
-                      <span style={{ flex: 1, fontSize: "12px", fontWeight: "500" }}>{phrase.text}</span>
-                      <button onClick={() => handleSendImmediate(phrase.text)} style={{ background: "transparent", border: "none", color: t.accent, padding: "4px" }}><Send size={14} /></button>
-                      <button onClick={() => setConfig({ ...config, phrases: { ...config.phrases, list: config.phrases.list.filter((_, i) => i !== idx) } })} style={{ background: "transparent", border: "none", color: t.error, padding: "4px" }}><Trash2 size={14} /></button>
+                    <div key={phrase.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "8px", backgroundColor: t.bgCardInner, borderRadius: "10px", marginBottom: "8px", border: `1px solid ${t.borderInput}` }}>
+                      <input 
+                        type="text" 
+                        value={phrase.text} 
+                        onChange={(e) => {
+                          const newList = config.phrases.list.map(p => p.id === phrase.id ? { ...p, text: e.target.value } : p);
+                          setConfig({ ...config, phrases: { ...config.phrases, list: newList } });
+                        }} 
+                        style={{ flex: 1, fontSize: "14px", fontWeight: "500", backgroundColor: "transparent", border: "none", color: t.textMain, outline: "none", padding: "8px" }} 
+                      />
+                      <button onClick={() => handleSendImmediate(phrase.text)} style={{ background: t.accent, padding: "12px", borderRadius: "8px", border: "none", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}><Send size={16} /></button>
+                      <button onClick={() => setConfig({ ...config, phrases: { ...config.phrases, list: config.phrases.list.filter((_, i) => i !== idx) } })} style={{ background: t.error, padding: "12px", borderRadius: "8px", border: "none", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}><Trash2 size={16} /></button>
                     </div>
                   ))}
                 </div>
               )}
 
-              {/* SAUDAÇÕES AUTOMÁTICAS (AGORA EMBAIXO) */}
+              {/* SAUDAÇÕES AUTOMÁTICAS REAJUSTADAS */}
               <div style={{ backgroundColor: t.bgCard, padding: "15px", borderRadius: "16px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                 <h3 style={{ fontSize: "11px", color: t.textMuted, margin: "0 0 12px 0", fontWeight: "800" }}>SAUDAÇÕES POR HORÁRIO</h3>
                 {(['bomDia', 'boaTarde', 'boaNoite'] as const).map(key => (
                   <div key={key} style={{ marginBottom: '10px' }}>
-                    <Toggle label={key === 'bomDia' ? 'Bom dia (00-11h)' : key === 'boaTarde' ? 'Boa tarde (12-17h)' : 'Boa noite (18-23h)'} checked={config.greetings[key].enabled} onChange={(v:any) => setConfig({...config, greetings: {...config.greetings, [key]: {...config.greetings[key], enabled: v}}})} />
+                    <Toggle label={key === 'bomDia' ? 'Bom dia (00h-11h59)' : key === 'boaTarde' ? 'Boa tarde (12h-17h59)' : 'Boa noite (18h-23h59)'} checked={config.greetings[key].enabled} onChange={(v:any) => setConfig({...config, greetings: {...config.greetings, [key]: {...config.greetings[key], enabled: v}}})} />
                     {config.greetings[key].enabled && (
-                      <input type="text" value={config.greetings[key].text} onChange={e => setConfig({...config, greetings: {...config.greetings, [key]: {...config.greetings[key], text: e.target.value}}})} placeholder="Complemento (Ex: Equipe!)" style={{ width: "100%", padding: "10px", borderRadius: "8px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "12px", boxSizing: "border-box", outline: "none", marginTop: "4px" }} />
+                      <input type="text" value={config.greetings[key].text} onChange={e => setConfig({...config, greetings: {...config.greetings, [key]: {...config.greetings[key], text: e.target.value}}})} placeholder="Complemento (Ex: Equipe!)" style={{ width: "100%", padding: "14px", borderRadius: "10px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14px", boxSizing: "border-box", outline: "none", marginTop: "4px" }} />
                     )}
                   </div>
                 ))}
@@ -820,11 +579,6 @@ export default function App() {
 
           {activeTab === "settings" && (
             <div className="tab-anim" key="settings">
-              <div style={{ textAlign: "center", marginBottom: "20px" }}>
-                <h1 style={{ fontSize: "26px", margin: "0 0 5px 0", color: t.textMain, fontWeight: "800" }}>Ajustes Visuais</h1>
-                <p style={{ color: t.textSub, fontSize: "13px", margin: 0 }}>Ajuste o comportamento visual e o sistema.</p>
-              </div>
-              
               <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", marginBottom: "20px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                 <label style={{ display: "block", fontSize: "11px", color: t.textMuted, fontWeight: "700", marginBottom: "12px" }}>TEMA DO APLICATIVO</label>
                 <div style={{ display: "flex", gap: "10px", marginBottom: "25px" }}>
@@ -841,7 +595,7 @@ export default function App() {
 
                 <label style={{ display: "block", fontSize: "11px", color: t.textMuted, fontWeight: "700", marginBottom: "10px" }}>PERSONALIZAÇÃO DO RELÓGIO</label>
                 
-                {/* GRADE DE ÍCONES (Igual ao Windows) */}
+                {/* GRADE DE ÍCONES */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px', marginBottom: '20px' }}>
                   {CLOCK_ICONS.map(icon => (
                     <div 
@@ -870,13 +624,9 @@ export default function App() {
           )}
 
           {activeTab === "about" && (
-            <div className="tab-anim" key="about">
-              <div style={{ textAlign: "center", marginBottom: "25px" }}>
-                <h1 style={{ fontSize: "26px", margin: "0 0 5px 0", color: t.textMain, fontWeight: "800" }}>Sobre o Matrix Hub</h1>
-                <p style={{ color: t.textSub, fontSize: "13px", margin: 0 }}>Orquestrador Executivo IoT</p>
-              </div>
+            <div className="tab-anim" style={{ display: "flex", flexDirection: "column", flex: 1 }} key="about">
               
-              <div style={{ display: "flex", flexDirection: "column", gap: "15px", paddingBottom: "20px" }}>
+              <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "15px", paddingBottom: "20px" }}>
                 <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", border: `1px solid ${t.border}`, lineHeight: "1.6", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                   <p style={{ margin: "0 0 15px 0", fontSize: "13px", color: t.textMain, textAlign: "justify" }}>
                     O <strong>Matrix Hub</strong> é um sistema de controle e orquestração para letreiros de matriz de LED integrados com placa ESP8266. Ele atua como um maestro, organizando informações em tempo real e sincronizando tudo através da sua rede Wi-Fi.
@@ -897,40 +647,45 @@ export default function App() {
                     <li><strong style={{ color: t.textMain }}>Atualização Remota (OTA):</strong> O aplicativo procura atualizações em nuvem e permite a instalação de novas melhorias diretamente pela interface.</li>
                   </ul>
                 </div>
+              </div>
 
+              {/* BOTÕES FIXOS NA BASE DA TELA SOBRE (Corrigido para não vazar texto) */}
+              <div style={{ position: "sticky", bottom: "-100px", margin: "0 -20px -100px -20px", padding: "10px 20px 100px 20px", backgroundColor: t.bgApp, zIndex: 5 }}>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
-                  <button 
-                    onClick={() => setShowTechStack(true)}
-                    style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px" }}
-                  >
-                    <Monitor size={20} color={t.accent} /> Versão 1.0.0
+                  <button onClick={() => setShowChangelog(true)} style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px" }}>
+                    <Info size={20} color={t.accent} /> Versão 1.1.0
                   </button>
-
-                  <button 
-                    onClick={() => setShowDevProfile(true)}
-                    style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px" }}
-                  >
+                  <button onClick={() => setShowTechStack(true)} style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px" }}>
+                    <Monitor size={20} color={t.accent} /> Tech Stack
+                  </button>
+                  <button onClick={() => setShowDevProfile(true)} style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px" }}>
                     <Info size={20} color={t.accent} /> Desenvolvedor
                   </button>
+                  <button onClick={() => setShowTutorial(true)} style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px", textAlign: "center" }}>
+                    <MapPin size={20} color={t.accent} /> Instalação
+                  </button>
                 </div>
-
-                <button 
-                  onClick={() => setShowTutorial(true)}
-                  style={{ padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "12px", fontWeight: "700", display: "flex", alignItems: "center", justifyContent: "center", gap: "10px", boxShadow: `0 4px 15px ${t.accent}40`, marginTop: "10px" }}
-                >
-                  <MapPin size={18} /> Guia de Instalação (Arduino)
-                </button>
-
-                {/* BOTÃO OTG COMENTADO PARA FUTURAS VERSÕES
-                <button 
-                  onClick={() => setFlashState({ show: true, step: 'idle', progress: 0, log: 'Conecte o NodeMCU usando um cabo OTG.' })}
-                  style={{ padding: "16px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "12px", fontWeight: "700", display: "flex", alignItems: "center", justifyContent: "center", gap: "10px", boxShadow: `0 4px 15px ${t.accent}40` }}
-                >
-                  <Usb size={20} /> Gravar Firmware na Placa (Cabo USB)
-                </button> 
-                */}
-
               </div>
+
+            </div>
+          )}
+
+          {activeTab === "notifications" && (
+            <div className="tab-anim" key="notifications">
+              
+              <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", marginBottom: "20px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
+                <p style={{ fontSize: "12px", color: t.textSub, textAlign: "justify", margin: "0 0 15px 0", lineHeight: "1.5" }}>
+                  Para que o letreiro consiga ler as mensagens que chegam no seu celular, você precisa autorizar o acesso nas configurações do Android.
+                </p>
+                <Toggle label="Habilitar Leitura de Alertas" checked={config.notif.enabled} onChange={(v:any) => setConfig({...config, notif: {...config.notif, enabled: v}})} />
+              </div>
+
+              {config.notif.enabled && (
+                <div style={{ backgroundColor: t.bgCard, padding: "15px", borderRadius: "16px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
+                  <h3 style={{ fontSize: "11px", color: t.textMuted, margin: "0 0 12px 0", fontWeight: "800", textTransform: "uppercase" }}>Aplicativos Principais</h3>
+                  <Toggle label="WhatsApp" checked={config.notif.apps["com.whatsapp"]} onChange={(v:any) => setConfig({...config, notif: {...config.notif, apps: {...config.notif.apps, "com.whatsapp": v}}})} />
+                </div>
+              )}
             </div>
           )}
 
@@ -943,8 +698,8 @@ export default function App() {
               { id: "weather", icon: CloudSun, label: "Clima" },
               { id: "news", icon: Newspaper, label: "Notícias" },
               { id: "phrases", icon: MessageSquare, label: "Mensagens" },
-              { id: "settings", icon: Settings, label: "Ajustes" },
-              { id: "about", icon: Info, label: "Sobre" }
+              { id: "notifications", icon: Bell, label: "Avisos" },
+              { id: "settings", icon: Settings, label: "Ajustes" }
             ].map(tab => (
               <button 
                 key={tab.id} onClick={() => setActiveTab(tab.id)} 
@@ -1023,80 +778,11 @@ export default function App() {
           </div>
         )}
 
-        {/* MODAL DO GRAVADOR OTG (USB) */}
-        {flashState.show && (
-          <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.85)", zIndex: 10000, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(8px)" }}>
-            <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "30px", borderRadius: "20px", width: "90%", maxWidth: "400px", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", gap: "20px" }}>
-              
-              <div style={{ textAlign: "center" }}>
-                <div style={{ width: "60px", height: "60px", borderRadius: "50%", backgroundColor: flashState.step === 'error' ? `${t.error}20` : flashState.step === 'success' ? `${t.success}20` : `${t.accent}20`, display: "flex", justifyContent: "center", alignItems: "center", margin: "0 auto 15px auto" }}>
-                  <Usb size={30} color={flashState.step === 'error' ? t.error : flashState.step === 'success' ? t.success : t.accent} />
-                </div>
-                <h2 style={{ margin: "0 0 8px 0", color: t.textMain, fontSize: "20px", fontWeight: "800" }}>
-                  {flashState.step === 'idle' && "Instalador OTG"}
-                  {flashState.step === 'connecting' && "Conectando..."}
-                  {flashState.step === 'flashing' && "Gravando Sistema"}
-                  {flashState.step === 'success' && "Tudo Pronto!"}
-                  {flashState.step === 'error' && "Falha na Gravação"}
-                </h2>
-                <p style={{ margin: "0", color: t.textSub, fontSize: "13px", lineHeight: "1.5" }}>
-                  {flashState.step === 'idle' && "1. Conecte um adaptador OTG no celular.\n2. Conecte o cabo USB na placa ESP8266.\n3. Autorize o acesso quando solicitado."}
-                  {flashState.step === 'connecting' && "Estabelecendo comunicação Serial a 115200 baud..."}
-                  {flashState.step === 'flashing' && "Não desconecte o cabo USB ou feche o aplicativo."}
-                  {flashState.step === 'success' && "O letreiro de LED está pronto para ser configurado!"}
-                  {flashState.step === 'error' && "Verifique o cabo e tente novamente."}
-                </p>
-              </div>
-
-              {/* Barra de Progresso e Terminal */}
-              {(flashState.step === 'flashing' || flashState.step === 'success' || flashState.step === 'error') && (
-                <div style={{ backgroundColor: "#000", padding: "15px", borderRadius: "12px", border: `1px solid ${t.borderInput}` }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "#00ff00", marginBottom: "8px", fontFamily: "monospace" }}>
-                    <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", marginRight: "10px" }}>$ {flashState.log}</span>
-                    <span>{flashState.progress}%</span>
-                  </div>
-                  <div style={{ width: "100%", height: "8px", backgroundColor: "#333", borderRadius: "4px", overflow: "hidden" }}>
-                    <div style={{ width: `${flashState.progress}%`, height: "100%", backgroundColor: flashState.step === 'error' ? t.error : "#00ff00", transition: "width 0.3s ease" }}></div>
-                  </div>
-                </div>
-              )}
-
-              {/* O INPUT FILE FOI REMOVIDO! O App lerá o binário oculto na pasta 'public' */}
-
-              <div style={{ display: "flex", gap: "10px", marginTop: "5px" }}>
-                {flashState.step !== 'flashing' && flashState.step !== 'connecting' && (
-                  <button 
-                    onClick={() => setFlashState(prev => ({ ...prev, show: false }))}
-                    style={{ flex: 1, padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "10px", fontWeight: "bold", fontSize: "14px" }}
-                  >
-                    {flashState.step === 'success' ? 'Concluir' : 'Cancelar'}
-                  </button>
-                )}
-
-                {(flashState.step === 'idle' || flashState.step === 'error') && (
-                  <button 
-                    onClick={handleStartFlash}
-                    style={{ flex: 1, padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "bold", fontSize: "14px" }}
-                  >
-                    Iniciar Gravação
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-{/* ======================================================== */}
-
-{/* ======================================================== */}
-        {/* NOVOS MODAIS V1.0.0 (TUTORIAL, STACK E DEV)                */}
-        {/* ======================================================== */}
-
         {/* 0. MODAL DE AJUDA DA API DE CLIMA */}
         {showWeatherHelp && (
           <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.85)", zIndex: 10000, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(8px)" }}>
             <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "0", borderRadius: "20px", width: "90%", maxWidth: "400px", maxHeight: "85vh", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
               
-              {/* CABEÇALHO FIXO */}
               <div style={{ padding: "30px 20px 20px 20px", backgroundColor: t.bgHeader, textAlign: "center", borderBottom: `1px solid ${t.border}` }}>
                 <div style={{ width: "60px", height: "60px", borderRadius: "50%", backgroundColor: `${t.accent}20`, display: "flex", justifyContent: "center", alignItems: "center", margin: "0 auto 15px auto" }}>
                   <CloudSun size={30} color={t.accent} />
@@ -1107,7 +793,6 @@ export default function App() {
                 </p>
               </div>
 
-              {/* CORPO ROLÁVEL */}
               <div className="no-scrollbar" style={{ flex: 1, padding: "20px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "12px", fontSize: "13px", color: t.textMain, lineHeight: "1.5", backgroundColor: t.bgCardInner }}>
                 <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}`, boxShadow: `0 2px 4px rgba(0,0,0,0.02)` }}>
                   <strong>Passo 1:</strong> Acesse o site oficial <b>openweathermap.org</b> pelo computador ou celular e clique em <i>"Create an Account"</i>.
@@ -1126,7 +811,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* BOTÃO FIXO NO RODAPÉ */}
               <div style={{ padding: "15px", backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}` }}>
                 <button 
                   onClick={() => setShowWeatherHelp(false)}
@@ -1140,15 +824,12 @@ export default function App() {
           </div>
         )}
 
-        {/* 1. MODAL DO TUTORIAL */}
-        {/* NOVOS MODAIS V1.0.0 (TUTORIAL, STACK E DEV)                */}
-        {/* ======================================================== */}
-
-        {/* 1. MODAL DO TUTORIAL */}
+        {/* 1. MODAL DO TUTORIAL COM BOTÃO FIXO */}
         {showTutorial && (
           <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.85)", zIndex: 10000, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(8px)" }}>
-            <div className="animate-slide-up no-scrollbar" style={{ backgroundColor: t.bgCard, padding: "30px", borderRadius: "20px", width: "90%", maxWidth: "400px", maxHeight: "85vh", overflowY: "auto", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", gap: "20px" }}>
-              <div style={{ textAlign: "center" }}>
+            <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "0", borderRadius: "20px", width: "90%", maxWidth: "450px", height: "80vh", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+              
+              <div style={{ padding: "30px 20px 20px 20px", backgroundColor: t.bgHeader, textAlign: "center", borderBottom: `1px solid ${t.border}` }}>
                 <div style={{ width: "60px", height: "60px", borderRadius: "50%", backgroundColor: `${t.accent}20`, display: "flex", justifyContent: "center", alignItems: "center", margin: "0 auto 15px auto" }}>
                   <Plug size={30} color={t.accent} />
                 </div>
@@ -1158,44 +839,50 @@ export default function App() {
                 </p>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: "12px", fontSize: "13px", color: t.textMain, lineHeight: "1.5" }}>
-                <div style={{ backgroundColor: t.bgCardInner, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
+              <div className="no-scrollbar" style={{ flex: 1, padding: "20px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "12px", fontSize: "13px", color: t.textMain, lineHeight: "1.5", backgroundColor: t.bgCardInner }}>
+                <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
                   <strong>Passo 1:</strong> No computador, abra a IDE do Arduino e instale o pacote de placas do ESP8266.
                 </div>
-                <div style={{ backgroundColor: t.bgCardInner, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
+                <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
                   <strong>Passo 2:</strong> Baixe o código fonte `MatrixHub.ino` no nosso repositório do GitHub.
                 </div>
-                <div style={{ backgroundColor: t.bgCardInner, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
+                <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
                   <strong>Passo 3:</strong> Conecte a placa no PC via cabo USB, selecione a porta correta na IDE e clique em "Carregar" (Upload).
                 </div>
-                <div style={{ backgroundColor: t.bgCardInner, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
+                <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
                   <strong>Passo 4:</strong> Após reiniciar, a placa vai criar uma rede Wi-Fi chamada "Matrix Hub". Conecte-se a ela com a senha <i>admin123</i>.
                 </div>
-                <div style={{ backgroundColor: t.bgCardInner, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
+                <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.accent}` }}>
                   <strong>Passo 5:</strong> Uma página abrirá no celular. Digite nela os dados do roteador Wi-Fi da sua casa.
                 </div>
-                <div style={{ backgroundColor: t.bgCardInner, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.success}` }}>
+                <div style={{ backgroundColor: t.bgCard, padding: "12px", borderRadius: "10px", borderLeft: `4px solid ${t.success}` }}>
                   <strong>Pronto!</strong> A placa vai reiniciar conectada à sua rede. O letreiro vai exibir um número IP (ex: 192.168.x.x). Digite esse número na tela inicial deste App!
                 </div>
               </div>
 
-              <button 
-                onClick={() => setShowTutorial(false)}
-                style={{ padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "bold", fontSize: "14px", marginTop: "10px" }}
-              >
-                Entendi, vamos lá!
-              </button>
+              <div style={{ padding: "15px", backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}` }}>
+                <button 
+                  onClick={() => setShowTutorial(false)}
+                  style={{ width: "100%", padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "bold", fontSize: "14px" }}
+                >
+                  Entendi, vamos lá!
+                </button>
+              </div>
+
             </div>
           </div>
         )}
 
-        {/* 2. MODAL DA STACK TECNOLÓGICA (MODERNIZADO) */}
+        {/* 2. MODAL DA STACK TECNOLÓGICA (MODERNIZADO E COM BOTÃO FIXO) */}
         {showTechStack && (
           <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.85)", zIndex: 10000, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(8px)" }} onClick={() => setShowTechStack(false)}>
-            <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "25px", borderRadius: "20px", width: "85%", maxWidth: "350px", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)" }} onClick={e => e.stopPropagation()}>
-              <h2 style={{ margin: "0 0 20px 0", color: t.textMain, fontSize: "18px", fontWeight: "800", textAlign: "center", display: "flex", justifyContent: "center", alignItems: "center", gap: "8px" }}><Monitor size={20} color={t.accent}/> Tech Stack</h2>
+            <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "0", borderRadius: "20px", width: "90%", maxWidth: "450px", height: "80vh", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", overflow: "hidden" }} onClick={e => e.stopPropagation()}>
               
-              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+              <div style={{ padding: "30px 20px 20px 20px", backgroundColor: t.bgHeader, textAlign: "center", borderBottom: `1px solid ${t.border}` }}>
+                <h2 style={{ margin: 0, color: t.textMain, fontSize: "20px", fontWeight: "800", display: "flex", justifyContent: "center", alignItems: "center", gap: "8px" }}><Monitor size={22} color={t.accent}/> Tech Stack</h2>
+              </div>
+
+              <div className="no-scrollbar" style={{ flex: 1, padding: "20px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "10px", backgroundColor: t.bgCardInner }}>
                 {[
                   { title: "Interface", desc: "React + TypeScript (Vite)", icon: "⚛️" },
                   { title: "Estilização", desc: "CSS in JS + Lucide Icons", icon: "🎨" },
@@ -1204,7 +891,7 @@ export default function App() {
                   { title: "Hardware Alvo", desc: "ESP8266 + MAX7219", icon: "⚙️" },
                   { title: "Firmware", desc: "C++ (Arduino Core)", icon: "💻" }
                 ].map((item, i) => (
-                  <div key={i} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "10px", backgroundColor: t.bgCardInner, borderRadius: "10px", border: `1px solid ${t.borderInput}` }}>
+                  <div key={i} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "12px", backgroundColor: t.bgCard, borderRadius: "10px", border: `1px solid ${t.borderInput}` }}>
                     <div style={{ fontSize: "20px" }}>{item.icon}</div>
                     <div style={{ display: "flex", flexDirection: "column" }}>
                       <span style={{ fontSize: "11px", color: t.accent, fontWeight: "800", textTransform: "uppercase" }}>{item.title}</span>
@@ -1214,7 +901,53 @@ export default function App() {
                 ))}
               </div>
 
-              <button onClick={() => setShowTechStack(false)} style={{ width: "100%", padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "12px", fontWeight: "bold", marginTop: "20px" }}>Voltar</button>
+              <div style={{ padding: "15px", backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}` }}>
+                <button 
+                  onClick={() => setShowTechStack(false)}
+                  style={{ width: "100%", padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "bold", fontSize: "14px" }}
+                >
+                  Voltar
+                </button>
+              </div>
+
+            </div>
+          </div>
+        )}
+
+        {/* MODAL DO CHANGELOG (NOVIDADES DA VERSÃO) */}
+        {showChangelog && (
+          <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.85)", zIndex: 10000, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(8px)" }}>
+            <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "0", borderRadius: "20px", width: "90%", maxWidth: "450px", height: "80vh", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+              
+              <div style={{ padding: "30px 20px 20px 20px", backgroundColor: t.bgHeader, textAlign: "center", borderBottom: `1px solid ${t.border}` }}>
+                <h2 style={{ margin: "0 0 5px 0", color: t.textMain, fontSize: "22px", fontWeight: "800" }}>Novidades v1.1.0</h2>
+                <p style={{ margin: "0", color: t.accent, fontSize: "13px", fontWeight: "600" }}>O que mudou desde a v1.0.0</p>
+              </div>
+
+              <div className="no-scrollbar" style={{ flex: 1, padding: "20px", overflowY: "auto", fontSize: "13px", color: t.textSub, lineHeight: "1.6", textAlign: "justify", display: "flex", flexDirection: "column", gap: "10px", backgroundColor: t.bgCardInner }}>
+                <h3 style={{ color: t.textMain, margin: "10px 0 5px 0", fontSize: "14px" }}>✨ Novas Funcionalidades</h3>
+                <ul style={{ margin: 0, paddingLeft: "20px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <li><strong>Notificações do WhatsApp:</strong> Agora o letreiro espelha as mensagens recebidas no seu celular em tempo real com um ícone dedicado de balão.</li>
+                  <li><strong>Alerta Inteligente (Híbrido):</strong> O aviso de mensagens pisca no lugar do relógio a cada 5 segundos. Assim que você lê no celular, o alerta some automaticamente na placa.</li>
+                </ul>
+
+                <h3 style={{ color: t.textMain, margin: "15px 0 5px 0", fontSize: "14px" }}>💅 Polimento e Interface</h3>
+                <ul style={{ margin: 0, paddingLeft: "20px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <li><strong>Cabeçalho Dinâmico (Sticky):</strong> Efeito nativo onde o título das telas substitui a logo "MATRIX HUB" durante a rolagem.</li>
+                  <li><strong>Animações Globais:</strong> Todos os botões, menus e inputs receberam física e resposta táctil aprimorada (Press Effect).</li>
+                  <li><strong>Melhoria de Usabilidade:</strong> Inputs de mensagens e saudações aumentados e refeitos para suportar toque fluído e direto.</li>
+                </ul>
+              </div>
+
+              <div style={{ padding: "15px", backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}` }}>
+                <button 
+                  onClick={() => setShowChangelog(false)}
+                  style={{ width: "100%", padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "bold", fontSize: "14px" }}
+                >
+                  Entendi
+                </button>
+              </div>
+
             </div>
           </div>
         )}
@@ -1224,33 +957,20 @@ export default function App() {
           <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.85)", zIndex: 10000, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(8px)" }}>
             <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "0", borderRadius: "20px", width: "90%", maxWidth: "450px", height: "80vh", border: `1px solid ${t.border}`, boxShadow: "0 25px 50px rgba(0,0,0,0.5)", display: "flex", flexDirection: "column", overflow: "hidden" }}>
               
-              {/* CABEÇALHO FIXO COM A FOTO */}
               <div style={{ padding: "30px 20px 20px 20px", backgroundColor: t.bgHeader, textAlign: "center", borderBottom: `1px solid ${t.border}` }}>
                 <img src="/dev_profile.png" alt="Daniel Cunha" style={{ width: "100px", height: "100px", borderRadius: "50%", objectFit: "cover", border: `3px solid ${t.accent}`, margin: "0 auto 15px auto", display: "block" }} />
                 <h2 style={{ margin: "0 0 5px 0", color: t.textMain, fontSize: "22px", fontWeight: "800" }}>Daniel Cunha</h2>
                 <p style={{ margin: "0", color: t.accent, fontSize: "13px", fontWeight: "600" }}>Hardware & Software Engineer</p>
               </div>
 
-              {/* CORPO ROLÁVEL (A FOTO NÃO SOME) */}
               <div className="no-scrollbar" style={{ flex: 1, padding: "20px", overflowY: "auto", fontSize: "13px", color: t.textSub, lineHeight: "1.6", textAlign: "justify", display: "flex", flexDirection: "column", gap: "10px", backgroundColor: t.bgCardInner }}>
-                <p style={{ margin: 0 }}>
-                  Formado Técnico Eletrônico pela ETE Júlio de Mesquita em 2003 e Bacharel em Ciência da Computação pela Estácio.
-                </p>
-                <p style={{ margin: 0 }}>
-                  Iniciou sua jornada na Canon do Brasil em 2003. Ao longo de 22 anos, atuou em diversas frentes críticas: da manutenção de fotônica, passando pelo treinamento da fábrica de reconstrução em Manaus, até a liderança de certificações junto à ANATEL.
-                </p>
-                <p style={{ margin: 0 }}>
-                  Em 2012, Daniel criou um sistema de controle baseado em web para o recebimento de equipamentos que revolucionou a logística interna. Essa iniciativa proativa lhe rendeu o honroso prêmio internacional <strong>Canon Spirit Awards</strong> em 2013[cite: 19].
-                </p>
-                <p style={{ margin: 0 }}>
-                  Atualmente, lidera projetos robustos mesclando Eletrônica e Software, sendo especialista no desenvolvimento de automações gerenciais com <strong>Python</strong>, <strong>Data Science</strong> (Pandas/Web Scraping) e Business Intelligence (Power BI).
-                </p>
-                <p style={{ margin: 0 }}>
-                  Apaixonado por aviação (membro da VATSIM), dedica seu tempo livre à construção de um cockpit caseiro de um Boeing 737-800NG, integrando programação e hardware embarcado.
-                </p>
+                <p style={{ margin: 0 }}>Formado Técnico Eletrônico pela ETE Júlio de Mesquita em 2003 e Bacharel em Ciência da Computação pela Estácio.</p>
+                <p style={{ margin: 0 }}>Iniciou sua jornada na Canon do Brasil em 2003. Ao longo de 22 anos, atuou em diversas frentes críticas: da manutenção de fotônica, passando pelo treinamento da fábrica de reconstrução em Manaus, até a liderança de certificações junto à ANATEL.</p>
+                <p style={{ margin: 0 }}>Em 2012, Daniel criou um sistema de controle baseado em web para o recebimento de equipamentos que revolucionou a logística interna. Essa iniciativa proativa lhe rendeu o honroso prêmio internacional <strong>Canon Spirit Awards</strong> em 2013.</p>
+                <p style={{ margin: 0 }}>Atualmente, lidera projetos robustos mesclando Eletrônica e Software, sendo especialista no desenvolvimento de automações gerenciais com <strong>Python</strong>, <strong>Data Science</strong> (Pandas/Web Scraping) e Business Intelligence (Power BI).</p>
+                <p style={{ margin: 0 }}>Apaixonado por aviação (membro da VATSIM), dedica seu tempo livre à construção de um cockpit caseiro de um Boeing 737-800NG, integrando programação e hardware embarcado.</p>
               </div>
 
-              {/* BOTÃO FIXO NO RODAPÉ DO MODAL */}
               <div style={{ padding: "15px", backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}` }}>
                 <button 
                   onClick={() => setShowDevProfile(false)}
@@ -1266,5 +986,4 @@ export default function App() {
       </div>
     </>
   );
-  
 }
