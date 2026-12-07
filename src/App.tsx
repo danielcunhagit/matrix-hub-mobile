@@ -7,6 +7,7 @@ interface BoardTelemetry {
   uptimeSec: number;
   freeHeap: number;
   maxBlock: number;
+  resetReason?: string;
   ntpSynced: boolean;
   boardTime: string;
   boardDate: number;
@@ -671,6 +672,8 @@ export default function App() {
   const [diagUnlocked, setDiagUnlocked] = useState(false);
   const [diagFeedback, setDiagFeedback] = useState("");
   const [isRebindingSvc, setIsRebindingSvc] = useState(false);
+  const [showNotifPermModal, setShowNotifPermModal] = useState(false);
+  const dismissedPermModalRef = useRef(false);
   const [newsError, setNewsError] = useState("");
   const [newsSyncMsg, setNewsSyncMsg] = useState("");
   const [isPushingNews, setIsPushingNews] = useState(false);
@@ -800,7 +803,12 @@ export default function App() {
 
   useEffect(() => {
     refreshNotifDiag();
-    const onVisible = () => { if (document.visibilityState === "visible") refreshNotifDiag(); };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        dismissedPermModalRef.current = false;
+        refreshNotifDiag();
+      }
+    };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", onVisible);
     // Enquanto houver pendência de permissão/serviço na aba Avisos, checa a cada 3s para ocultar o alerta sozinho assim que ativo
@@ -813,6 +821,22 @@ export default function App() {
       if (pollTimer) clearInterval(pollTimer);
     };
   }, [activeTab]);
+
+  // Exibe o modal automaticamente quando o app perceber que a permissão ou o serviço está pendente
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || !notifDiag.checked || showSplash || showTutorial) {
+      return;
+    }
+    const needsAttention = !notifDiag.granted || !notifDiag.connected;
+    if (!needsAttention) {
+      setShowNotifPermModal(false);
+      dismissedPermModalRef.current = false;
+      return;
+    }
+    if (!dismissedPermModalRef.current) {
+      setShowNotifPermModal(true);
+    }
+  }, [notifDiag.checked, notifDiag.granted, notifDiag.connected, showSplash, showTutorial]);
 
   useEffect(() => {
     if (Capacitor.isNativePlatform()) {
@@ -2548,8 +2572,8 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10.5px", color: t.textMuted, padding: "2px 4px" }}>
-                        <span>Ativo há {formatTime(boardStatus.uptimeSec)}</span>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10.5px", color: t.textMuted, padding: "2px 4px", gap: "6px" }}>
+                        <span>Ativo há {formatTime(boardStatus.uptimeSec)}{boardStatus.resetReason ? ` • Boot: ${boardStatus.resetReason}` : ""}</span>
                         <span>RAM: {(boardStatus.freeHeap / 1024).toFixed(1)} KB (SSL: {(boardStatus.maxBlock / 1024).toFixed(1)} KB)</span>
                       </div>
                     </div>
@@ -2960,6 +2984,65 @@ export default function App() {
           </div>
         )}
 
+        {/* MODAL AUTOMÁTICO DE PERMISSÃO / SERVIÇO ANDROID */}
+        {showNotifPermModal && Capacitor.isNativePlatform() && (!notifDiag.granted || !notifDiag.connected) && (
+          <div
+            onClick={() => { dismissedPermModalRef.current = true; setShowNotifPermModal(false); }}
+            style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.8)", zIndex: 10002, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(6px)" }}
+          >
+            <div
+              onClick={e => e.stopPropagation()}
+              className="animate-slide-up"
+              style={{ backgroundColor: t.bgCard, padding: "26px 22px", borderRadius: "20px", width: "90%", maxWidth: "410px", border: `1px solid ${!notifDiag.granted ? t.error : t.accent}`, boxShadow: "0 25px 50px rgba(0,0,0,0.45)", display: "flex", flexDirection: "column", gap: "16px" }}
+            >
+              <div style={{ textAlign: "center" }}>
+                <div style={{ width: "56px", height: "56px", borderRadius: "50%", backgroundColor: `${!notifDiag.granted ? t.error : t.accent}20`, display: "flex", justifyContent: "center", alignItems: "center", margin: "0 auto 12px auto" }}>
+                  <ShieldAlert size={28} color={!notifDiag.granted ? t.error : t.accent} />
+                </div>
+                <h2 style={{ margin: "0 0 8px 0", color: t.textMain, fontSize: "19px", fontWeight: "800" }}>
+                  {!notifDiag.granted ? "Permissão do Android Necessária" : "Serviço em Segundo Plano Pendente"}
+                </h2>
+                <p style={{ margin: 0, color: t.textSub, fontSize: "13px", lineHeight: "1.5", textAlign: "justify" }}>
+                  {!notifDiag.granted
+                    ? "Ative o acesso para 'Matrix Hub Alertas' nas configurações do Android para liberar a leitura de notificações e músicas no letreiro."
+                    : "A permissão está ativa, mas o serviço de segundo plano precisa ser reconectado. Toque em 'Reconectar' ou abra os ajustes para desligar e religar a chave uma vez."}
+                </p>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                {notifDiag.granted && !notifDiag.connected && (
+                  <button
+                    disabled={isRebindingSvc}
+                    onClick={async () => {
+                      await handleForceServiceRebind();
+                      await refreshNotifDiag();
+                    }}
+                    style={{ width: "100%", padding: "13px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "800", fontSize: "13px" }}
+                  >
+                    {isRebindingSvc ? "Reconectando Serviço..." : "🔄 Reconectar Serviço Agora"}
+                  </button>
+                )}
+
+                <button
+                  onClick={async () => {
+                    try { await MatrixNative.openNotifSettings(); } catch {}
+                  }}
+                  style={{ width: "100%", padding: "13px", backgroundColor: !notifDiag.granted ? t.error : t.bgCardInner, color: !notifDiag.granted ? "#fff" : t.textMain, border: !notifDiag.granted ? "none" : `1px solid ${t.borderInput}`, borderRadius: "10px", fontWeight: "800", fontSize: "13px" }}
+                >
+                  {!notifDiag.granted ? "Autorizar nas Configurações" : "Abrir Ajustes de Notificações"}
+                </button>
+
+                <button
+                  onClick={() => { dismissedPermModalRef.current = true; setShowNotifPermModal(false); }}
+                  style={{ width: "100%", padding: "11px", backgroundColor: "transparent", color: t.textMuted, border: "none", borderRadius: "10px", fontWeight: "700", fontSize: "12px" }}
+                >
+                  Depois
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* MODAL DE ATUALIZAÇÃO AUTOMÁTICA (OTA) DIRETO DO GITHUB */}
         {updateState.show && (
           <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.75)", zIndex: 10001, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(6px)" }}>
@@ -3012,12 +3095,22 @@ export default function App() {
 
               <div style={{ display: "flex", gap: "10px" }}>
                 {(updateState.type === 'up-to-date' || updateState.type === 'error' || updateState.type === 'installing') && (
-                  <button
-                    onClick={() => setUpdateState(prev => ({ ...prev, show: false }))}
-                    style={{ flex: 1, padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "800", fontSize: "13.5px" }}
-                  >
-                    Fechar
-                  </button>
+                  <>
+                    <button
+                      onClick={() => setUpdateState(prev => ({ ...prev, show: false }))}
+                      style={{ flex: 1, padding: "14px", backgroundColor: (updateState.type === 'error' && updateState.downloadUrl) ? t.bgCardInner : t.accent, color: (updateState.type === 'error' && updateState.downloadUrl) ? t.textMain : "#fff", border: (updateState.type === 'error' && updateState.downloadUrl) ? `1px solid ${t.borderInput}` : "none", borderRadius: "10px", fontWeight: "800", fontSize: "13.5px" }}
+                    >
+                      Fechar
+                    </button>
+                    {updateState.type === 'error' && updateState.downloadUrl && (
+                      <button
+                        onClick={() => { window.open(updateState.downloadUrl, '_blank'); setUpdateState(prev => ({ ...prev, show: false })); }}
+                        style={{ flex: 1.3, padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "800", fontSize: "13px" }}
+                      >
+                        Baixar no Navegador
+                      </button>
+                    )}
+                  </>
                 )}
 
                 {updateState.type === 'permission' && (

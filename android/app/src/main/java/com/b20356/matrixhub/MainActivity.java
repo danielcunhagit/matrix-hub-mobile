@@ -1,5 +1,7 @@
 package com.b20356.matrixhub;
 
+import android.app.Activity;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -123,7 +125,7 @@ public class MainActivity extends BridgeActivity {
         if (pendingOtaInstall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (getPackageManager().canRequestPackageInstalls()) {
                 try {
-                    launchApkInstaller(this);
+                    launchApkInstaller(this, this);
                 } catch (Exception e) {
                     Log.e(TAG, "Erro ao retomar instalacao OTA apos permissao", e);
                 }
@@ -131,18 +133,100 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private static JSObject launchApkInstaller(Context ctx) throws Exception {
+    @SuppressWarnings("deprecation")
+    private static String extractSignatureSha256(PackageInfo pInfo) {
+        if (pInfo == null) return "";
+        try {
+            Signature sig = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && pInfo.signingInfo != null) {
+                Signature[] sigs = pInfo.signingInfo.hasMultipleSigners()
+                        ? pInfo.signingInfo.getApkContentsSigners()
+                        : pInfo.signingInfo.getSigningCertificateHistory();
+                if (sigs != null && sigs.length > 0) sig = sigs[0];
+            }
+            if (sig == null && pInfo.signatures != null && pInfo.signatures.length > 0) {
+                sig = pInfo.signatures[0];
+            }
+            if (sig == null) return "";
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(sig.toByteArray());
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < digest.length; i++) {
+                if (i > 0) sb.append(':');
+                sb.append(String.format(Locale.US, "%02X", digest[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void validateDownloadedApkOrThrow(Context ctx, File apkFile) throws Exception {
+        PackageManager pm = ctx.getPackageManager();
+        int flags = PackageManager.GET_SIGNATURES;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            flags |= PackageManager.GET_SIGNING_CERTIFICATES;
+        }
+
+        PackageInfo archiveInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+        if (archiveInfo == null) {
+            archiveInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+        }
+        if (archiveInfo == null) {
+            throw new Exception("O arquivo APK baixado esta corrompido ou incompleto. Tente novamente.");
+        }
+        if (!ctx.getPackageName().equals(archiveInfo.packageName)) {
+            throw new Exception("Pacote invalido no APK baixado (" + archiveInfo.packageName + ").");
+        }
+
+        PackageInfo installedInfo = pm.getPackageInfo(ctx.getPackageName(), flags);
+        long installedCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? installedInfo.getLongVersionCode()
+                : installedInfo.versionCode;
+        long archiveCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? archiveInfo.getLongVersionCode()
+                : archiveInfo.versionCode;
+
+        if (archiveCode < installedCode) {
+            throw new Exception("O APK no GitHub possui versionCode (" + archiveCode + ") menor que o instalado (" + installedCode + ").");
+        }
+
+        String installedSha = extractSignatureSha256(installedInfo);
+        String archiveSha = extractSignatureSha256(archiveInfo);
+        if (!installedSha.isEmpty() && !archiveSha.isEmpty() && !installedSha.equals(archiveSha)) {
+            boolean installedIsDebug = (ctx.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            if (installedIsDebug) {
+                throw new Exception("Conflito de Assinatura Digital: a versao instalada no celular e de teste (DEBUG) e a nova usa a Keystore Oficial (RELEASE). Desinstale o app antigo uma unica vez e instale a nova versao.");
+            } else {
+                throw new Exception("Conflito de Assinatura Digital: o APK publicado no GitHub foi assinado com uma chave diferente da Keystore Oficial instalada neste celular.");
+            }
+        }
+    }
+
+    private static JSObject launchApkInstaller(final Context ctx, final Activity activity) throws Exception {
         File apkFile = new File(ctx.getCacheDir(), "matrix_hub_update.apk");
         if (!apkFile.exists() || apkFile.length() < 102400) {
             throw new Exception("Pacote APK nao encontrado ou incompleto no cache.");
         }
 
+        validateDownloadedApkOrThrow(ctx, apkFile);
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!ctx.getPackageManager().canRequestPackageInstalls()) {
                 pendingOtaInstall = true;
-                Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.getPackageName()));
-                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(permIntent);
+                final Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.getPackageName()));
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (activity != null && !activity.isFinishing()) {
+                            activity.startActivity(permIntent);
+                        } else {
+                            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            ctx.startActivity(permIntent);
+                        }
+                    }
+                });
 
                 JSObject ret = new JSObject();
                 ret.put("status", "permission_required");
@@ -152,11 +236,24 @@ public class MainActivity extends BridgeActivity {
         }
 
         pendingOtaInstall = false;
-        Uri apkUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", apkFile);
-        Intent installIntent = new Intent(Intent.ACTION_VIEW);
+        final Uri apkUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", apkFile);
+        final Intent installIntent = new Intent(Intent.ACTION_VIEW);
         installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-        installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        ctx.startActivity(installIntent);
+        installIntent.setClipData(ClipData.newRawUri("", apkUri));
+        installIntent.putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true);
+        installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                if (activity != null && !activity.isFinishing()) {
+                    activity.startActivity(installIntent);
+                } else {
+                    installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(installIntent);
+                }
+            }
+        });
 
         JSObject ret = new JSObject();
         ret.put("status", "installing");
@@ -568,7 +665,7 @@ public class MainActivity extends BridgeActivity {
         @PluginMethod
         public void installDownloadedApk(PluginCall call) {
             try {
-                JSObject ret = launchApkInstaller(getContext());
+                JSObject ret = launchApkInstaller(getContext(), getActivity());
                 call.resolve(ret);
             } catch (Exception e) {
                 call.reject(e.getMessage());
@@ -650,7 +747,9 @@ public class MainActivity extends BridgeActivity {
                             throw new Exception("Servidor GitHub retornou HTTP " + errCode + " ao baixar o APK.");
                         }
 
-                        long totalBytes = (long) conn.getContentLength();
+                        long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                                ? conn.getContentLengthLong()
+                                : (long) conn.getContentLength();
                         is = conn.getInputStream();
                         fos = new FileOutputStream(outFile);
 
@@ -689,8 +788,12 @@ public class MainActivity extends BridgeActivity {
                         conn.disconnect();
                         conn = null;
 
+                        if (totalBytes > 0 && downloaded != totalBytes) {
+                            throw new Exception("Download interrompido (" + downloaded + " de " + totalBytes + " bytes). Verifique o Wi-Fi e tente novamente.");
+                        }
+
                         clearWakeFlag();
-                        JSObject result = launchApkInstaller(getContext());
+                        JSObject result = launchApkInstaller(getContext(), getActivity());
                         call.resolve(result);
                     } catch (Exception e) {
                         clearWakeFlag();
