@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -76,8 +77,11 @@ public class WidgetInputActivity extends Activity {
     }
 
     private String removeAcentos(String str) {
-        String normalized = Normalizer.normalize(str, Normalizer.Form.NFD);
-        return normalized.replaceAll("\\p{InCombiningDiacriticalMarks}+", "").toUpperCase();
+        if (str == null) return "";
+        String safeBrackets = str.replace('[', '(').replace(']', ')');
+        String normalized = Normalizer.normalize(safeBrackets, Normalizer.Form.NFD);
+        String semAcento = normalized.replaceAll("\\p{InCombiningDiacriticalMarks}+", "").toUpperCase();
+        return semAcento.replaceAll("[^\\x20-\\x7E]", "").replaceAll("\\s+", " ").trim();
     }
 
     // Função para mostrar a tela de erro
@@ -113,7 +117,8 @@ public class WidgetInputActivity extends Activity {
                     HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                     conn.setRequestMethod("POST");
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                    conn.setConnectTimeout(3000); // 3 Segundos limite
+                    conn.setConnectTimeout(3000);
+                    conn.setReadTimeout(3000);
                     conn.setDoOutput(true);
 
                     JSONObject jsonParam = new JSONObject();
@@ -149,6 +154,7 @@ public class WidgetInputActivity extends Activity {
                     });
                     conn.disconnect();
                 } catch (Exception e) {
+                    Log.e("MatrixWidgetInput", "Erro ao enviar mensagem pelo widget", e);
                     showErrorScreen();
                 }
             }

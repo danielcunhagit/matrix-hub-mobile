@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Seguranca Android Keystore & Artefatos Locais APK
+*.jks
+*.keystore
+key.properties
+Keystore_Oficial/
+android/app/release/*.apk
+android/app/build/

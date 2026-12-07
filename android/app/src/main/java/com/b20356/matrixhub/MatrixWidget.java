@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.util.Log;
 import android.widget.RemoteViews;
 
 import org.json.JSONObject;
@@ -49,11 +50,13 @@ public class MatrixWidget extends AppWidgetProvider {
                 Intent intent = new Intent(context, WidgetInputActivity.class);
                 intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                 PendingIntent pendingIntent = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                views.setOnClickPendingIntent(R.id.widget_root, pendingIntent);
                 views.setOnClickPendingIntent(R.id.widget_unified_button, pendingIntent);
                 // =========================================================
 
                 SharedPreferences prefs = context.getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE);
-                String ip = prefs.getString("matrix_ip", "");
+                String rawIp = prefs.getString("matrix_ip", "");
+                String ip = rawIp != null ? rawIp.trim() : "";
 
                 boolean isOnline = false;
                 if (!ip.isEmpty()) {
@@ -61,7 +64,9 @@ public class MatrixWidget extends AppWidgetProvider {
                         URL url = new URL("http://" + ip + "/api/message");
                         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                         conn.setRequestMethod("POST");
-                        conn.setConnectTimeout(3000); // 3 segundos de limite
+                        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                        conn.setConnectTimeout(3000);
+                        conn.setReadTimeout(3000);
                         conn.setDoOutput(true);
 
                         JSONObject jsonParam = new JSONObject();
@@ -77,6 +82,7 @@ public class MatrixWidget extends AppWidgetProvider {
                         }
                         conn.disconnect();
                     } catch (Exception e) {
+                        Log.e("MatrixWidget", "Falha no ping do widget para IP " + ip, e);
                         isOnline = false;
                     }
                 }
