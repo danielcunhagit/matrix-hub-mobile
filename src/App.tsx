@@ -1,9 +1,25 @@
 import { useState, useEffect, useRef } from "react";
 import { CloudSun, Newspaper, MessageSquare, Settings, Info, RefreshCw, Send, Trash2, Plus, Wifi, WifiOff, Plug, MapPin, Sun, Moon, Monitor, HelpCircle, Bell, Cpu, Upload, Activity, Music, BookOpen, ShieldAlert, Eye, EyeOff } from "lucide-react";
-import { Capacitor, CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
+import {
+  isTauriDesktop,
+  isAndroidNative,
+  hasNativeLanRadar,
+  platformHttp,
+  discoverMatrixOnLan,
+  syncDesktopTrayState,
+  listenDesktopEvents,
+  flashFirmwareViaDesktop,
+  checkDesktopOtaUpdate,
+  openExternalLink,
+  type DesktopOtaHandle
+} from './platformBridge';
 
 interface BoardTelemetry {
+  fwVersion?: string;
+  configRev?: number;
+  clockIcon?: string;
   uptimeSec: number;
   freeHeap: number;
   maxBlock: number;
@@ -30,12 +46,23 @@ interface BoardTelemetry {
   jwReady: boolean;
 }
 
-const APP_VERSION = "1.1.2";
+const APP_VERSION = "2.0.0";
 
 const RELEASE_HISTORY = [
   {
-    version: "1.1.2",
+    version: "2.0.0",
     tag: "ATUAL",
+    subtitle: "Ecossistema Unificado Android & Windows + Sync Bidirecional",
+    items: [
+      { title: "Transição Contínua PC ↔ Celular (Seamless Handoff)", desc: "A EEPROM do letreiro atua como fonte única da verdade (get_config + revisão em tempo real), sincronizando ajustes entre Windows e Android sem conflitos." },
+      { title: "Paridade Visual & Sidebar Desktop", desc: " Código único React 19 para Android e Windows Desktop com Sidebar lateral, brilho (0–15), Modo Noturno, 15 mensagens, Texto Diário e Cofre Multi-Wi-Fi." },
+      { title: "Bandeja do Windows & Motor Autônomo Livre", desc: "Atalhos rápidos de ícone e alerta urgente no System Tray do Windows sem bloquear o ciclo da placa nem cortar notificações/músicas do celular." },
+      { title: "Firmware Único OTG & esptool", desc: "Binário unificado compatível simultaneamente com gravação via cabo USB OTG no Android (SLIP) e USB Serial no Windows (esptool)." }
+    ]
+  },
+  {
+    version: "1.1.2",
+    tag: "ANTERIOR",
     subtitle: "Provisionamento Wi-Fi In-App, Cartão Único & Blindagem 5G",
     items: [
       { title: "Assistente & Gravador OTG em Cartão Único", desc: "Fluxo interativo focado em uma etapa por vez (0% a 100%) com validação visual automática, unificado ao Gravador USB OTG." },
@@ -46,7 +73,7 @@ const RELEASE_HISTORY = [
   },
   {
     version: "1.1.1",
-    tag: "ANTERIOR",
+    tag: "HISTÓRICO",
     subtitle: "Multi-Wi-Fi, Modo Musical, Brilho & UX",
     items: [
       { title: "Cofre Multi-Wi-Fi (Casa & Trabalho)", desc: "Memoriza automaticamente até 5 redes Wi-Fi na EEPROM com varredura inteligente de sinal e reconexão autônoma após quedas longas de energia." },
@@ -485,8 +512,17 @@ export default function App() {
   const [newsPreview, setNewsPreview] = useState<string[]>([]);
   const [newPhrase, setNewPhrase] = useState("");
   const [showSplash, setShowSplash] = useState(true);
+  const isDesktop = isTauriDesktop();
+  const [showUrgentModal, setShowUrgentModal] = useState(false);
+  const [urgentText, setUrgentText] = useState("");
+  const skipNextBoardSyncRef = useRef(false);
+  const isConfigHydratedRef = useRef(false);
+  const lastKnownConfigRevRef = useRef<number>(0);
+  const isPullingConfigRef = useRef(false);
+  const desktopOtaRef = useRef<DesktopOtaHandle | null>(null);
 
   const [showTutorial, setShowTutorial] = useState(() => {
+    if (isTauriDesktop()) return false;
     if (localStorage.getItem("matrix_onboarding_done") === "true") return false;
     try {
       const saved = localStorage.getItem("matrix_mobile_config");
@@ -683,8 +719,16 @@ export default function App() {
   const [isSavingWifi, setIsSavingWifi] = useState(false);
 
   const refreshNotifDiag = async () => {
-    if (!Capacitor.isNativePlatform()) {
-      setNotifDiag(prev => ({ ...prev, checked: true, granted: true, connected: true, lastLog: "Modo Web (instale o APK para telemetria nativa)." }));
+    if (!isAndroidNative()) {
+      setNotifDiag(prev => ({
+        ...prev,
+        checked: true,
+        granted: true,
+        connected: true,
+        lastLog: isDesktop
+          ? "Modo Desktop Windows ativo (alertas de apps e músicas rodam pelo serviço em 2º plano do Android)."
+          : "Modo Web (instale o app para telemetria nativa)."
+      }));
       return;
     }
     try {
@@ -708,7 +752,7 @@ export default function App() {
   };
 
   const handleForceServiceRebind = async () => {
-    if (!Capacitor.isNativePlatform() || isRebindingSvc) return;
+    if (!isAndroidNative() || isRebindingSvc) return;
     setIsRebindingSvc(true);
     setDiagFeedback("Reiniciando vínculo do serviço no Android (aguarde ~2s)...");
     try {
@@ -725,6 +769,10 @@ export default function App() {
   const runDiagBoardTest = async (testId: string) => {
     const ip = config.ip.trim();
     if (testId === 'native_os_notif') {
+      if (!isAndroidNative()) {
+        setDiagFeedback("ℹ️ Notificação OS exclusiva do Android. Use '💬 Simular WhatsApp' para validar o alerta no painel.");
+        return;
+      }
       try {
         const res = await MatrixNative.sendTestNotification();
         setDiagFeedback(res.sent ? `✅ ${res.message}` : `⚠️ ${res.message}`);
@@ -741,11 +789,19 @@ export default function App() {
       return;
     }
     if (!ip) {
-      setDiagFeedback("⚠️ Conecte ou informe o IP do letreiro no topo antes de testar o hardware.");
+      setDiagFeedback("⚠️ Conecte ou informe o IP do letreiro antes de testar o hardware.");
+      return;
+    }
+    if (testId === 'ssot_pull') {
+      setDiagFeedback(`Lendo estado das 5 abas na EEPROM em ${ip} (mode: get_config)...`);
+      const ok = await pullConfigFromBoard(ip, true);
+      setDiagFeedback(ok
+        ? `✅ 5 abas SSOT hidratadas da EEPROM (Rev #${lastKnownConfigRevRef.current} • Avisos Sync=${notifBoardConfiguredRef.current ? "ATIVO" : "SEMEANDO"})!`
+        : "⚠️ Falha ao ler get_config (placa ocupada em SSL ou firmware anterior ao MBB).");
       return;
     }
 
-    const postBoard = (data: any) => CapacitorHttp.post({
+    const postBoard = (data: any) => platformHttp.post({
       url: `http://${ip}/api/message`,
       headers: { "Content-Type": "application/json" },
       data,
@@ -811,8 +867,7 @@ export default function App() {
     };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", onVisible);
-    // Enquanto houver pendência de permissão/serviço na aba Avisos, checa a cada 3s para ocultar o alerta sozinho assim que ativo
-    const pollTimer = (Capacitor.isNativePlatform() && activeTab === "notifications")
+    const pollTimer = (isAndroidNative() && activeTab === "notifications")
       ? setInterval(refreshNotifDiag, 3000)
       : null;
     return () => {
@@ -822,9 +877,8 @@ export default function App() {
     };
   }, [activeTab]);
 
-  // Exibe o modal automaticamente quando o app perceber que a permissão ou o serviço está pendente
   useEffect(() => {
-    if (!Capacitor.isNativePlatform() || !notifDiag.checked || showSplash || showTutorial) {
+    if (!isAndroidNative() || !notifDiag.checked || showSplash || showTutorial) {
       return;
     }
     const needsAttention = !notifDiag.granted || !notifDiag.connected;
@@ -839,7 +893,7 @@ export default function App() {
   }, [notifDiag.checked, notifDiag.granted, notifDiag.connected, showSplash, showTutorial]);
 
   useEffect(() => {
-    if (Capacitor.isNativePlatform()) {
+    if (isAndroidNative()) {
       MatrixNative.getAppSigningInfo().then(setSigningInfo).catch(() => {});
     }
   }, []);
@@ -872,6 +926,10 @@ export default function App() {
     }
     return defaultConfig;
   });
+
+  const configLatestRef = useRef(config);
+  configLatestRef.current = config;
+  const notifBoardConfiguredRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--accent', t.accent);
@@ -913,50 +971,257 @@ export default function App() {
         nativeMap[`matrix_notif_${pkg}`] = isEnabled ? "true" : "false";
       }
 
-      if (Capacitor.isNativePlatform()) {
+      if (isAndroidNative()) {
         try {
           await MatrixNative.syncNativeConfig({ prefs: nativeMap });
+        } catch (err) {
+          console.warn("[Android Bridge] Falha ao sincronizar CapacitorStorage:", err);
+        }
+        try {
+          for (const [key, value] of Object.entries(nativeMap)) {
+            await Preferences.set({ key, value });
+          }
         } catch {}
       }
-      try {
-        for (const [key, value] of Object.entries(nativeMap)) {
-          await Preferences.set({ key, value });
-        }
-      } catch {}
     };
     syncNativePrefs();
   }, [config, activeTheme]);
 
-  // 2. Sincroniza com o ESP8266 apenas quando conectado e quando dados da placa mudarem
+  // 1B. Mantém ícone e status da Bandeja do Windows (System Tray) sincronizados
   useEffect(() => {
-    if (connStatus !== 'success') return;
+    if (!isDesktop) return;
+    syncDesktopTrayState(connStatus === 'success', config.ip.trim(), config.weather.apiKey.trim());
+  }, [isDesktop, connStatus, config.ip, config.weather.apiKey]);
+
+  // 1C. Escuta comandos rápidos disparados pela Bandeja do Windows (Troca de Ícone e Alerta Urgente)
+  useEffect(() => {
+    if (!isDesktop) return;
+    return listenDesktopEvents({
+      onTrayIconChange: async (newIcon) => {
+        skipNextBoardSyncRef.current = true;
+        setConfig(prev => ({ ...prev, general: { ...prev.general, clockIcon: newIcon } }));
+        const targetIp = config.ip.trim();
+        if (!targetIp) return;
+        try {
+          const res = await platformHttp.post({
+            url: `http://${targetIp}/api/message`,
+            data: { mode: "change_icon", icon: newIcon },
+            connectTimeout: 4500,
+            readTimeout: 4500
+          });
+          if (res.status === 200 && typeof res.data?.configRev === "number") {
+            lastKnownConfigRevRef.current = res.data.configRev;
+          }
+          setTaskLog("⌚ Ícone do relógio atualizado pela bandeja!");
+          setTimeout(() => setTaskLog(""), 3000);
+        } catch (err) {
+          console.warn("[Tray Icon] Falha ao enviar change_icon:", err);
+        }
+      },
+      onUrgentDialog: () => {
+        setShowUrgentModal(true);
+      }
+    });
+  }, [isDesktop, config.ip]);
+
+  // Hidratação Bidirecional SSOT das 5 abas (com Trava Anti-Sobrescrita e semeadura automática MBB)
+  async function pullConfigFromBoard(ipOverride?: string, forceApply = false): Promise<boolean> {
+    const targetIp = (ipOverride ?? config.ip).trim();
+    if (!targetIp || isPullingConfigRef.current) return false;
+    isPullingConfigRef.current = true;
+
+    const requestGetConfigOnce = () =>
+      platformHttp.post({
+        url: `http://${targetIp}/api/message`,
+        data: { mode: "get_config" },
+        connectTimeout: 5000,
+        readTimeout: 5000
+      });
+
+    try {
+      let res;
+      try {
+        res = await requestGetConfigOnce();
+      } catch {
+        // Re-tentativa curta caso a placa esteja finalizando leitura SSL (G1 / JW)
+        await new Promise(r => setTimeout(r, 1500));
+        res = await requestGetConfigOnce();
+      }
+
+      if (res.status === 200 && res.data && res.data.mode === "get_config") {
+        const d = res.data;
+        const remoteRev = typeof d.configRev === "number" ? d.configRev : 0;
+        if (!forceApply && isConfigHydratedRef.current && remoteRev > 0 && remoteRev === lastKnownConfigRevRef.current) {
+          return true;
+        }
+
+        const remotePhrases: Phrase[] = [];
+        if (Array.isArray(d.phrases)) {
+          d.phrases.slice(0, 15).forEach((item: unknown, idx: number) => {
+            const txt = typeof item === "string" ? item.trim() : "";
+            if (txt.length > 0) {
+              remotePhrases.push({ id: `ssot_${idx + 1}_${remoteRev}`, text: txt });
+            }
+          });
+        } else {
+          for (let i = 1; i <= 15; i++) {
+            const txt = typeof d[`phrase${i}`] === "string" ? d[`phrase${i}`].trim() : "";
+            if (txt.length > 0) {
+              remotePhrases.push({ id: `ssot_${i}_${remoteRev}`, text: txt });
+            }
+          }
+        }
+
+        const curLocalNotif = configLatestRef.current.notif;
+        const localHasActiveNotif =
+          curLocalNotif.enabled ||
+          Boolean(curLocalNotif.musicEnabled) ||
+          Object.values(curLocalNotif.apps).some(Boolean);
+        const remoteNotifConfigured = Boolean(d.notifConfigured);
+        const shouldSeedLocalNotifToBoard = !remoteNotifConfigured && localHasActiveNotif;
+
+        if (remoteNotifConfigured || shouldSeedLocalNotifToBoard) {
+          notifBoardConfiguredRef.current = true;
+        }
+
+        // Se o celular já tinha alertas configurados antes da migração MBB, semeia na EEPROM automaticamente
+        skipNextBoardSyncRef.current = !shouldSeedLocalNotifToBoard;
+        lastKnownConfigRevRef.current = remoteRev;
+        isConfigHydratedRef.current = true;
+
+        setConfig(prev => ({
+          ...prev,
+          ip: targetIp,
+          general: {
+            ...prev.general,
+            cycleInterval: typeof d.cycleDuration === "number" && d.cycleDuration >= 15 ? d.cycleDuration : prev.general.cycleInterval,
+            clockSlide: typeof d.clockSlide === "boolean" ? d.clockSlide : prev.general.clockSlide,
+            showSeconds: typeof d.showSeconds === "boolean" ? d.showSeconds : prev.general.showSeconds,
+            scrollSpeed: typeof d.scrollSpeed === "number" ? d.scrollSpeed : prev.general.scrollSpeed,
+            clockIcon: typeof d.clockIcon === "string" && d.clockIcon ? d.clockIcon : prev.general.clockIcon,
+            brightness: typeof d.brightness === "number" ? d.brightness : prev.general.brightness,
+            nightModeEnabled: typeof d.nightModeEnabled === "boolean" ? d.nightModeEnabled : prev.general.nightModeEnabled,
+            nightStartHour: typeof d.nightStartHour === "number" ? d.nightStartHour : prev.general.nightStartHour,
+            nightEndHour: typeof d.nightEndHour === "number" ? d.nightEndHour : prev.general.nightEndHour
+          },
+          weather: {
+            ...prev.weather,
+            enabled: typeof d.weatherEnabled === "boolean" ? d.weatherEnabled : prev.weather.enabled,
+            apiKey: typeof d.apiKey === "string" ? d.apiKey : prev.weather.apiKey,
+            lat: typeof d.lat === "string" ? d.lat : prev.weather.lat,
+            lon: typeof d.lon === "string" ? d.lon : prev.weather.lon,
+            cityNameOnly: typeof d.cityName === "string" ? d.cityName : prev.weather.cityNameOnly,
+            cityQuery:
+              typeof d.cityName === "string" && d.cityName
+                ? (d.cityName !== prev.weather.cityNameOnly || !prev.weather.cityQuery ? d.cityName : prev.weather.cityQuery)
+                : prev.weather.cityQuery,
+            showCity: typeof d.showCity === "boolean" ? d.showCity : prev.weather.showCity,
+            showTemp: typeof d.showTemp === "boolean" ? d.showTemp : prev.weather.showTemp,
+            showDesc: typeof d.showDesc === "boolean" ? d.showDesc : prev.weather.showDesc,
+            showMinMax: typeof d.showMinMax === "boolean" ? d.showMinMax : prev.weather.showMinMax
+          },
+          news: {
+            ...prev.news,
+            enabled: typeof d.newsEnabled === "boolean" ? d.newsEnabled : prev.news.enabled,
+            newsUpdateInterval: typeof d.newsInterval === "number" ? d.newsInterval : prev.news.newsUpdateInterval
+          },
+          phrases: {
+            ...prev.phrases,
+            enabled: typeof d.phrasesEnabled === "boolean" ? d.phrasesEnabled : prev.phrases.enabled,
+            randomOrder: typeof d.randomPhrases === "boolean" ? d.randomPhrases : prev.phrases.randomOrder,
+            list: remotePhrases
+          },
+          greetings: {
+            bomDia: {
+              enabled: Boolean(d.greetings?.bomDia?.enabled ?? prev.greetings.bomDia.enabled),
+              text: typeof d.greetings?.bomDia?.text === "string" ? d.greetings.bomDia.text : prev.greetings.bomDia.text
+            },
+            boaTarde: {
+              enabled: Boolean(d.greetings?.boaTarde?.enabled ?? prev.greetings.boaTarde.enabled),
+              text: typeof d.greetings?.boaTarde?.text === "string" ? d.greetings.boaTarde.text : prev.greetings.boaTarde.text
+            },
+            boaNoite: {
+              enabled: Boolean(d.greetings?.boaNoite?.enabled ?? prev.greetings.boaNoite.enabled),
+              text: typeof d.greetings?.boaNoite?.text === "string" ? d.greetings.boaNoite.text : prev.greetings.boaNoite.text
+            }
+          },
+          notif: remoteNotifConfigured
+            ? {
+                ...prev.notif,
+                enabled: typeof d.notifEnabled === "boolean" ? d.notifEnabled : prev.notif.enabled,
+                musicEnabled: typeof d.musicEnabled === "boolean" ? d.musicEnabled : prev.notif.musicEnabled,
+                apps: {
+                  "com.whatsapp": Boolean(d.notifApps?.["com.whatsapp"] ?? prev.notif.apps["com.whatsapp"]),
+                  sms: Boolean(d.notifApps?.["sms"] ?? prev.notif.apps["sms"]),
+                  gmail: Boolean(d.notifApps?.["gmail"] ?? prev.notif.apps["gmail"]),
+                  outlook: Boolean(d.notifApps?.["outlook"] ?? prev.notif.apps["outlook"]),
+                  territorios: Boolean(d.notifApps?.["territorios"] ?? prev.notif.apps["territorios"]),
+                  telegram: Boolean(d.notifApps?.["telegram"] ?? prev.notif.apps["telegram"]),
+                  ifood: Boolean(d.notifApps?.["ifood"] ?? prev.notif.apps["ifood"]),
+                  mercadolivre: Boolean(d.notifApps?.["mercadolivre"] ?? prev.notif.apps["mercadolivre"])
+                }
+              }
+            : prev.notif,
+          jw: {
+            ...prev.jw,
+            dailyEnabled: typeof d.jwDailyEnabled === "boolean" ? d.jwDailyEnabled : prev.jw.dailyEnabled
+          }
+        }));
+        return true;
+      }
+
+      if (res.status === 400) {
+        // Firmware legado (<2.0.0): bloqueia envio inicial automático para nunca zerar a placa ao conectar
+        skipNextBoardSyncRef.current = true;
+        isConfigHydratedRef.current = true;
+      }
+      return false;
+    } catch (err) {
+      // Zero-Wipe Guard: mantém isConfigHydratedRef = false em timeout transitório para impedir envio de config vazia
+      console.warn("[SSOT] Timeout transitório ao consultar get_config (Zero-Wipe Guard ativo):", err);
+      return false;
+    } finally {
+      isPullingConfigRef.current = false;
+    }
+  }
+
+  // 2. Sincroniza as 5 abas com o ESP8266 apenas após hidratar da placa e quando o usuário alterar ajustes
+  useEffect(() => {
+    if (connStatus !== 'success' || !isConfigHydratedRef.current) return;
+    if (skipNextBoardSyncRef.current) {
+      skipNextBoardSyncRef.current = false;
+      return;
+    }
     const timeoutId = setTimeout(() => handleSyncToMatrix(), 800);
     return () => clearTimeout(timeoutId);
-  }, [connStatus, config.general, config.weather, config.news, config.phrases, config.greetings, config.jw, jwDaily, jwDailyDate, jwNext, jwNextDate]);
+  }, [connStatus, config.general, config.weather, config.news, config.phrases, config.greetings, config.notif, config.jw, jwDaily, jwDailyDate, jwNext, jwNextDate]);
 
-  // 3. Conecta automaticamente ao abrir o app (ou descobre o IP via Radar se já concluiu a instalação)
+  // 3. Conecta automaticamente no boot (no Android novo, sonda a rede para pular o OTG se a placa já estiver configurada)
   useEffect(() => {
     if (config.ip.trim()) {
       handleTestConnection();
-    } else if (Capacitor.isNativePlatform() && localStorage.getItem("matrix_onboarding_done") === "true") {
-      handleRadarDiscovery();
+    } else if (hasNativeLanRadar()) {
+      const isFirstTimeAndroidProbe = isAndroidNative() && localStorage.getItem("matrix_onboarding_done") !== "true";
+      handleRadarDiscovery(isFirstTimeAndroidProbe);
     }
   }, []);
 
-  // 4. Reconecta ao voltar do segundo plano somente se a conexão tiver caído por erro
+  // 4. Ao retomar foco (troca PC <-> Celular), reconecta se caiu ou checa revisão SSOT instantaneamente
   useEffect(() => {
-    const onVisibilityResume = () => {
-      if (
-        document.visibilityState === "visible" &&
-        config.ip.trim() &&
-        !manualDisconnectRef.current &&
-        connStatus === 'error'
-      ) {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== "visible" || !config.ip.trim() || manualDisconnectRef.current) return;
+      if (connStatus === 'error') {
         handleTestConnection();
+      } else if (connStatus === 'success') {
+        fetchBoardStatus();
       }
     };
-    document.addEventListener("visibilitychange", onVisibilityResume);
-    return () => document.removeEventListener("visibilitychange", onVisibilityResume);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    window.addEventListener("focus", onFocusOrVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.removeEventListener("focus", onFocusOrVisible);
+    };
   }, [config.ip, connStatus]);
 
   const removeAcentos = (str: string) => str ? str.replace(/\[/g, "(").replace(/\]/g, ")").normalize("NFD").replace(/[\u0300-\u036f]/g, "") : "";
@@ -965,7 +1230,7 @@ export default function App() {
     const targetIp = (ipOverride ?? config.ip).trim();
     if (!targetIp) return null;
     try {
-      const res = await CapacitorHttp.post({
+      const res = await platformHttp.post({
         url: `http://${targetIp}/api/message`,
         headers: { "Content-Type": "application/json" },
         data: { mode: "status" },
@@ -975,6 +1240,23 @@ export default function App() {
       if (res.status === 200 && res.data && typeof res.data.uptimeSec === "number") {
         const st = res.data as BoardTelemetry;
         setBoardStatus(st);
+        if (typeof st.configRev === "number" && st.configRev > 0) {
+          if (
+            !isPullingConfigRef.current &&
+            (!isConfigHydratedRef.current ||
+              (lastKnownConfigRevRef.current > 0 && st.configRev !== lastKnownConfigRevRef.current))
+          ) {
+            const wasHydrated = isConfigHydratedRef.current;
+            pullConfigFromBoard(targetIp, true).then((ok) => {
+              if (ok && wasHydrated) {
+                setTaskLog("🔄 Ajustes atualizados a partir de outro dispositivo!");
+                setTimeout(() => setTaskLog(""), 3000);
+              }
+            });
+          } else if (lastKnownConfigRevRef.current === 0) {
+            lastKnownConfigRevRef.current = st.configRev;
+          }
+        }
         return st;
       }
     } catch {}
@@ -986,7 +1268,7 @@ export default function App() {
     setIsForcingSync(true);
     setTaskLog("Ordenando auto-atualização na placa...");
     try {
-      await CapacitorHttp.post({
+      await platformHttp.post({
         url: `http://${config.ip.trim()}/api/message`,
         headers: { "Content-Type": "application/json" },
         data: { mode: "force_sync", target },
@@ -1013,26 +1295,27 @@ export default function App() {
   const handleForcePushNews = async () => {
     if (connStatus !== 'success' || isPushingNews) return;
     setIsPushingNews(true);
-    setNewsSyncMsg("Coletando manchetes no celular e injetando na placa...");
+    setNewsSyncMsg("Coletando manchetes e injetando na placa...");
     try {
       let headlines = [...newsPreview];
       if (headlines.length === 0) {
-        const directRes = await CapacitorHttp.get({ url: "https://g1.globo.com/rss/g1/" });
+        const directRes = await platformHttp.get({ url: "https://g1.globo.com/rss/g1/" });
         if (directRes.status === 200 && typeof directRes.data === "string") {
-          headlines = Array.from(directRes.data.matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>/g))
+          const rawXml: string = directRes.data;
+          headlines = Array.from(rawXml.matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>/g))
             .slice(0, 3)
-            .map(m => m[1].replace("<![CDATA[", "").replace("]]>", "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim())
+            .map((m: RegExpMatchArray) => m[1].replace("<![CDATA[", "").replace("]]>", "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim())
             .filter(Boolean);
           if (headlines.length > 0) setNewsPreview(headlines);
         }
       }
 
       if (headlines.length === 0) {
-        setNewsSyncMsg("Erro: Não foi possível baixar as manchetes no celular.");
+        setNewsSyncMsg("Erro: Não foi possível baixar as manchetes.");
         return;
       }
 
-      await CapacitorHttp.post({
+      await platformHttp.post({
         url: `http://${config.ip.trim()}/api/message`,
         headers: { "Content-Type": "application/json" },
         data: {
@@ -1065,23 +1348,28 @@ export default function App() {
     return () => clearInterval(timer);
   }, [connStatus]);
 
-  const handleRadarDiscovery = async (): Promise<boolean> => {
-    if (!Capacitor.isNativePlatform()) {
-      setTaskLog("Radar UDP disponível no aplicativo Android.");
-      setTimeout(() => setTaskLog(""), 3000);
+  const handleRadarDiscovery = async (silentOnboardingProbeOrEvent?: boolean | React.MouseEvent): Promise<boolean> => {
+    const silentProbe = silentOnboardingProbeOrEvent === true;
+    if (!hasNativeLanRadar()) {
+      if (!silentProbe) {
+        setTaskLog("Radar UDP disponível no aplicativo instalado (Android ou Windows).");
+        setTimeout(() => setTaskLog(""), 3000);
+      }
       return false;
     }
     if (isScanningRadar || isConnectingRef.current) return false;
     setIsScanningRadar(true);
     isConnectingRef.current = true;
     manualDisconnectRef.current = false;
-    setConnStatus('testing');
-    setTaskLog("Varrendo rede Wi-Fi em busca do letreiro...");
+    if (!silentProbe) {
+      setConnStatus('testing');
+      setTaskLog("Varrendo rede local em busca do letreiro...");
+    }
     try {
-      const disc = await MatrixNative.discoverMatrixIp();
+      const disc = await discoverMatrixOnLan(() => MatrixNative.discoverMatrixIp());
       if (disc.found && disc.ip) {
         setConfig(prev => ({ ...prev, ip: disc.ip }));
-        const pingRes = await CapacitorHttp.post({
+        const pingRes = await platformHttp.post({
           url: `http://${disc.ip}/api/message`,
           headers: { "Content-Type": "application/json" },
           data: { mode: "ping" },
@@ -1089,21 +1377,31 @@ export default function App() {
           readTimeout: 5000
         });
         if (pingRes.status === 200) {
+          await pullConfigFromBoard(disc.ip, true);
+          localStorage.setItem("matrix_onboarding_done", "true");
+          if (silentProbe) {
+            setShowTutorial(false);
+          }
           setConnStatus('success');
           fetchBoardStatus(disc.ip);
-          setTaskLog(`Letreiro localizado (${disc.ip})!`);
+          setTaskLog(silentProbe ? `✅ Letreiro existente sincronizado (${disc.ip})!` : `Letreiro localizado (${disc.ip})!`);
           setTimeout(() => setTaskLog(""), 3500);
           return true;
         }
       }
-      setConnStatus('error');
-      setTaskLog(disc.message || "Letreiro não encontrado nesta rede Wi-Fi.");
-      setTimeout(() => setTaskLog(""), 3500);
+      if (!silentProbe) {
+        setConnStatus('error');
+        setTaskLog(disc.message || "Letreiro não encontrado nesta rede.");
+        setTimeout(() => setTaskLog(""), 3500);
+      }
       return false;
-    } catch {
-      setConnStatus('error');
-      setTaskLog("Não foi possível localizar o letreiro na rede.");
-      setTimeout(() => setTaskLog(""), 3500);
+    } catch (err) {
+      console.warn("[Radar UDP] Falha na busca automática:", err);
+      if (!silentProbe) {
+        setConnStatus('error');
+        setTaskLog("Não foi possível localizar o letreiro na rede.");
+        setTimeout(() => setTaskLog(""), 3500);
+      }
       return false;
     } finally {
       setIsScanningRadar(false);
@@ -1114,7 +1412,7 @@ export default function App() {
   const handleTestConnection = async (ipOverride?: string) => {
     const targetIp = (ipOverride ?? config.ip).trim();
     if (!targetIp) {
-      if (Capacitor.isNativePlatform()) await handleRadarDiscovery();
+      if (hasNativeLanRadar()) await handleRadarDiscovery();
       return;
     }
     if (isConnectingRef.current) return;
@@ -1123,7 +1421,7 @@ export default function App() {
     setConnStatus('testing'); 
     setTaskLog("Procurando letreiro na rede...");
     try {
-      const res = await CapacitorHttp.post({
+      const res = await platformHttp.post({
         url: `http://${targetIp}/api/message`,
         headers: { "Content-Type": "application/json" },
         data: { mode: "ping" },
@@ -1134,22 +1432,22 @@ export default function App() {
         if (ipOverride && ipOverride.trim() !== config.ip.trim()) {
           setConfig(prev => ({ ...prev, ip: targetIp }));
         }
+        await pullConfigFromBoard(targetIp, true);
         setConnStatus('success'); 
         fetchBoardStatus(targetIp);
-        setTaskLog("Conectado com sucesso!");
+        setTaskLog("Conectado e sincronizado!");
         setTimeout(() => setTaskLog(""), 3000);
         return;
       }
       setConnStatus('error'); 
       setTaskLog("Dispositivo recusou a conexão.");
     } catch {
-      // Se trocou entre Casa e Trabalho ou reiniciou com novo IP no roteador, aciona o Radar UDP automaticamente!
-      if (Capacitor.isNativePlatform()) {
+      if (hasNativeLanRadar()) {
         try {
           setTaskLog("Buscando novo IP do letreiro na rede...");
-          const disc = await MatrixNative.discoverMatrixIp();
+          const disc = await discoverMatrixOnLan(() => MatrixNative.discoverMatrixIp());
           if (disc.found && disc.ip && disc.ip !== targetIp) {
-            const retry = await CapacitorHttp.post({
+            const retry = await platformHttp.post({
               url: `http://${disc.ip}/api/message`,
               headers: { "Content-Type": "application/json" },
               data: { mode: "ping" },
@@ -1158,6 +1456,7 @@ export default function App() {
             });
             if (retry.status === 200) {
               setConfig(prev => ({ ...prev, ip: disc.ip }));
+              await pullConfigFromBoard(disc.ip, true);
               setConnStatus('success');
               fetchBoardStatus(disc.ip);
               setTaskLog(`Conectado automaticamente (${disc.ip})!`);
@@ -1207,7 +1506,7 @@ export default function App() {
     setIsSavingWifi(true);
     setWifiMgrMsg("Gravando rede no Cofre Multi-Wi-Fi da placa...");
     try {
-      const res = await CapacitorHttp.post({
+      const res = await platformHttp.post({
         url: `http://${config.ip.trim()}/api/message`,
         headers: { "Content-Type": "application/json" },
         data: { mode: "add_wifi", ssid, pass: newWifiPass },
@@ -1233,7 +1532,7 @@ export default function App() {
   const handleRemoveSavedWifi = async (ssid: string) => {
     if (connStatus !== 'success') return;
     try {
-      await CapacitorHttp.post({
+      await platformHttp.post({
         url: `http://${config.ip.trim()}/api/message`,
         headers: { "Content-Type": "application/json" },
         data: { mode: "remove_wifi", ssid },
@@ -1248,12 +1547,24 @@ export default function App() {
   };
 
   const handleSyncToMatrix = async () => {
-    if (connStatus !== 'success' || manualDisconnectRef.current) return;
+    if (connStatus !== 'success' || manualDisconnectRef.current || !isConfigHydratedRef.current) return;
     const targetIp = config.ip.trim();
     if (!targetIp) return;
     setTaskLog("Sincronizando configurações...");
+    const hasAnyNotifToggle =
+      notifBoardConfiguredRef.current ||
+      config.notif.enabled ||
+      Boolean(config.notif.musicEnabled) ||
+      Object.values(config.notif.apps).some(Boolean);
+    if (hasAnyNotifToggle) {
+      notifBoardConfiguredRef.current = true;
+    }
     const payload: any = {
       mode: "config", cycleDuration: config.general.cycleInterval, weatherEnabled: config.weather.enabled, newsEnabled: config.news.enabled, newsInterval: config.news.newsUpdateInterval, apiKey: config.weather.apiKey, lat: config.weather.lat, lon: config.weather.lon, cityName: config.weather.cityNameOnly, showCity: config.weather.showCity, showTemp: config.weather.showTemp, showDesc: config.weather.showDesc, showMinMax: config.weather.showMinMax, clockSlide: config.general.clockSlide, showSeconds: config.general.showSeconds, scrollSpeed: config.general.scrollSpeed, clockIcon: config.general.clockIcon, brightness: config.general.brightness ?? 3, nightModeEnabled: config.general.nightModeEnabled ?? false, nightStartHour: config.general.nightStartHour ?? 22, nightEndHour: config.general.nightEndHour ?? 7, utcOffset: (new Date().getTimezoneOffset()) * -60, greetings: config.greetings, phrasesEnabled: config.phrases.enabled, randomPhrases: config.phrases.randomOrder,
+      notifConfigured: hasAnyNotifToggle,
+      notifEnabled: config.notif.enabled,
+      musicEnabled: config.notif.musicEnabled ?? false,
+      notifApps: config.notif.apps,
       news1: newsPreview[0] ? "NOTICIA: " + removeAcentos(newsPreview[0]).toUpperCase() : "",
       news2: newsPreview[1] ? "NOTICIA: " + removeAcentos(newsPreview[1]).toUpperCase() : "",
       news3: newsPreview[2] ? "NOTICIA: " + removeAcentos(newsPreview[2]).toUpperCase() : "",
@@ -1269,7 +1580,7 @@ export default function App() {
       payload[`phrase${i + 1}`] = config.phrases.list[i] ? removeAcentos(config.phrases.list[i].text).toUpperCase() : "";
     }
 
-    const postConfigOnce = () => CapacitorHttp.post({
+    const postConfigOnce = () => platformHttp.post({
       url: `http://${targetIp}/api/message`,
       headers: { "Content-Type": "application/json" },
       data: payload,
@@ -1282,13 +1593,15 @@ export default function App() {
       try {
         res = await postConfigOnce();
       } catch {
-        // Caso o ESP8266 esteja concluindo um handshake SSL (G1/JW), aguarda 2s e tenta mais uma vez antes de cair
         await new Promise(r => setTimeout(r, 2000));
         res = await postConfigOnce();
       }
 
       if (res.status === 200) {
-        if (config.jw.dailyEnabled && jwDailyDate > 0) {
+        if (typeof res.data?.configRev === "number") {
+          lastKnownConfigRevRef.current = res.data.configRev;
+        }
+        if (isAndroidNative() && config.jw.dailyEnabled && jwDailyDate > 0) {
           await Preferences.set({ key: 'matrix_jw_synced_board_ymd', value: String(jwDailyDate) });
         }
         setTaskLog("Placa sincronizada!");
@@ -1297,7 +1610,7 @@ export default function App() {
         setConnStatus('error');
         setTaskLog("Letreiro recusou sincronização.");
       }
-    } catch (e) {
+    } catch {
       setConnStatus('error');
       setTaskLog("Letreiro offline no momento.");
     } finally { 
@@ -1306,8 +1619,43 @@ export default function App() {
   };
 
   const handleSendImmediate = async (text: string) => {
-    if (connStatus !== 'success') return;
-    try { await CapacitorHttp.post({ url: `http://${config.ip}/api/message`, headers: { "Content-Type": "application/json" }, data: { mode: "phrase", text: removeAcentos(text).toUpperCase() } }); } catch (e) {}
+    const targetIp = config.ip.trim();
+    if (!targetIp) return;
+    try {
+      await platformHttp.post({
+        url: `http://${targetIp}/api/message`,
+        headers: { "Content-Type": "application/json" },
+        data: { mode: "phrase", text: removeAcentos(text).toUpperCase() }
+      });
+      setTaskLog("🚀 Mensagem enviada ao letreiro!");
+      setTimeout(() => setTaskLog(""), 2500);
+    } catch (err) {
+      console.warn("[Express Msg] Erro ao enviar mensagem imediata:", err);
+    }
+  };
+
+  const handleSendUrgentFromModal = async () => {
+    const clean = urgentText.trim();
+    if (!clean) return;
+    const targetIp = config.ip.trim();
+    if (!targetIp) {
+      setTaskLog("⚠️ Conecte ao letreiro antes de enviar um alerta.");
+      return;
+    }
+    try {
+      await platformHttp.post({
+        url: `http://${targetIp}/api/message`,
+        headers: { "Content-Type": "application/json" },
+        data: { mode: "phrase", text: removeAcentos(clean).toUpperCase() }
+      });
+      setUrgentText("");
+      setShowUrgentModal(false);
+      setTaskLog("⚡ Alerta urgente exibido no painel!");
+      setTimeout(() => setTaskLog(""), 3000);
+    } catch (err) {
+      setTaskLog("❌ Falha ao enviar alerta urgente.");
+      console.warn("[Urgent Modal] Falha HTTP:", err);
+    }
   };
 
   const getLocalYmd = (d: Date) => d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
@@ -1318,7 +1666,7 @@ export default function App() {
     const dd = d.getDate();
     const ymd = getLocalYmd(d);
 
-    const res = await CapacitorHttp.get({ 
+    const res = await platformHttp.get({ 
       url: `https://wol.jw.org/pt/wol/dt/r5/lp-t/${yyyy}/${mm}/${dd}?_t=${Date.now()}`,
       headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' } 
     });
@@ -1355,9 +1703,9 @@ export default function App() {
     
     setTimeout(async () => {
       try { 
-        await CapacitorHttp.post({ url: `http://${config.ip}/api/message`, headers: { "Content-Type": "application/json" }, data: { mode: "reset_wifi" } }); 
+        await platformHttp.post({ url: `http://${config.ip}/api/message`, headers: { "Content-Type": "application/json" }, data: { mode: "reset_wifi" } }); 
         setConnStatus('idle');
-      } catch (e) {}
+      } catch {}
       setIsResetting(false);
       setShowResetModal(false);
     }, 2500);
@@ -1370,8 +1718,17 @@ export default function App() {
   };
 
   const handleCheckUsb = async () => {
-    if (!Capacitor.isNativePlatform()) {
-      setUsbStatus({ connected: false, hasPermission: false, chipName: "", message: "Gravação USB OTG disponível apenas no APK Android instalado." });
+    if (isDesktop) {
+      setUsbStatus({
+        connected: true,
+        hasPermission: true,
+        chipName: "esptool Auto-COM (Windows)",
+        message: "esptool pronto: conecte a placa via USB ao PC (feche o Monitor Serial)."
+      });
+      return;
+    }
+    if (!isAndroidNative()) {
+      setUsbStatus({ connected: false, hasPermission: false, chipName: "", message: "Gravação USB disponível no aplicativo Android (OTG) ou Windows (esptool)." });
       return;
     }
     try {
@@ -1424,7 +1781,7 @@ export default function App() {
     clearWizTransitionTimer();
     wizAutoAdvancedRef.current = {};
     setWizMode(mode);
-    setWizStep(1);
+    setWizStep(isDesktop ? 2 : 1);
     setWizAnim('tab-anim');
     setFlashState({ active: false, progress: 0, statusMsg: "", logs: [], error: "", done: false });
     setUsbDevTaps(0);
@@ -1432,7 +1789,7 @@ export default function App() {
     setFwSource('bundled');
     setUsbBaud(115200);
     setManualBoot(false);
-    setWizStep1Done(false);
+    setWizStep1Done(isDesktop);
     setWizStep2Done(false);
     setWizStep3Done(false);
     setWizDetectedIp("");
@@ -1447,7 +1804,6 @@ export default function App() {
     setTimeout(handleCheckUsb, 120);
   };
 
-  // Redireciona o botão "Abrir Gravador USB OTG" de Ajustes para o mesmo fluxo de cartões interativos
   const handleOpenUsbModal = () => {
     handleOpenOnboardingWizard('flasher');
   };
@@ -1463,7 +1819,7 @@ export default function App() {
   };
 
   const handleRequestUsbPerm = async () => {
-    if (!Capacitor.isNativePlatform()) return;
+    if (!isAndroidNative()) return;
     try {
       const res = await MatrixNative.requestUsbPermission();
       setUsbStatus(prev => ({ ...prev, connected: !!res.chipName, hasPermission: res.granted, chipName: res.chipName || prev.chipName, message: res.message }));
@@ -1494,12 +1850,38 @@ export default function App() {
 
   const handleStartUsbFlash = async (): Promise<boolean> => {
     if (flashState.active) return false;
-    if (!Capacitor.isNativePlatform()) {
-      setFlashState(prev => ({ ...prev, error: "Instale o APK no Android para usar a porta USB OTG." }));
+    if (fwSource === 'external' && !externalBin) {
+      setFlashState(prev => ({ ...prev, error: "Selecione primeiro um arquivo .bin ou .bin.gz." }));
       return false;
     }
-    if (fwSource === 'external' && !externalBin) {
-      setFlashState(prev => ({ ...prev, error: "Selecione primeiro um arquivo .bin ou .bin.gz do celular." }));
+
+    if (isDesktop) {
+      setFlashState({ active: true, progress: 5, statusMsg: "Iniciando esptool nas portas COM do Windows...", logs: [], error: "", done: false });
+      try {
+        const summary = await flashFirmwareViaDesktop({
+          baudRate: usbBaud,
+          base64Data: fwSource === 'external' ? externalBin?.base64 : undefined,
+          onProgress: (pct, cleanLine) => {
+            const ts = new Date().toLocaleTimeString('pt-BR', { hour12: false });
+            setFlashState(prev => ({
+              ...prev,
+              progress: pct,
+              statusMsg: cleanLine,
+              logs: [...prev.logs.slice(-40), `[${ts}] ${cleanLine}`]
+            }));
+          }
+        });
+        setFlashState(prev => ({ ...prev, active: false, progress: 100, done: true, statusMsg: summary }));
+        return true;
+      } catch (e: any) {
+        const errMsg = e?.message || String(e);
+        setFlashState(prev => ({ ...prev, active: false, done: false, error: errMsg, statusMsg: "Gravação interrompida." }));
+        return false;
+      }
+    }
+
+    if (!isAndroidNative()) {
+      setFlashState(prev => ({ ...prev, error: "Instale o aplicativo no Android ou Windows para gravar via USB." }));
       return false;
     }
 
@@ -1563,9 +1945,9 @@ export default function App() {
     }
   };
 
-  // Monitora continuamente a porta USB OTG enquanto o assistente estiver aberto
+  // Monitora continuamente a porta USB OTG enquanto o assistente estiver aberto no Android
   useEffect(() => {
-    if (!showTutorial || !Capacitor.isNativePlatform()) return;
+    if (!showTutorial || !isAndroidNative()) return;
     const pollUsb = async () => {
       if (flashState.active || wizWifiBusy !== 'idle') return;
       try {
@@ -1590,7 +1972,7 @@ export default function App() {
   const handleFinishOnboarding = () => {
     if (flashState.active) return;
     clearWizTransitionTimer();
-    if (Capacitor.isNativePlatform()) {
+    if (isAndroidNative()) {
       MatrixNative.disconnectMatrixAp().catch(() => {});
     }
     setWizApConnected(false);
@@ -1624,30 +2006,42 @@ export default function App() {
     handleSelectWizardNetwork(preferred);
   };
 
-  // Verifica silenciosamente via interface Wi-Fi (imune ao 5G) se o letreiro já subiu na rede local
+  // Verifica silenciosamente via interface Wi-Fi/LAN se o letreiro já subiu na rede local
   const checkWizardLanSilently = async (manualClick = false): Promise<boolean> => {
-    if (!Capacitor.isNativePlatform()) return false;
+    if (!hasNativeLanRadar()) return false;
     if (wizWifiBusy !== 'idle' || wizApConnected) return false;
 
     if (manualClick) {
       setWizWifiBusy('checking');
-      setWizWifiMsg("🔍 Procurando o letreiro na sua rede Wi-Fi...");
+      setWizWifiMsg("🔍 Procurando o letreiro na sua rede local...");
     }
     try {
       const savedIp = (wizDetectedIp || config.ip).trim();
       if (savedIp && !savedIp.startsWith("192.168.4.")) {
-        const lanCheck = await MatrixNative.verifyLanBoard({ ip: savedIp });
-        if (lanCheck.ok) {
+        let lanOk = false;
+        if (isAndroidNative()) {
+          const lanCheck = await MatrixNative.verifyLanBoard({ ip: savedIp });
+          lanOk = lanCheck.ok;
+        } else {
+          const pingRes = await platformHttp.post({
+            url: `http://${savedIp}/api/message`,
+            data: { mode: "ping" },
+            connectTimeout: 2800,
+            readTimeout: 2800
+          });
+          lanOk = pingRes.status === 200;
+        }
+        if (lanOk) {
           setConfig(prev => ({ ...prev, ip: savedIp }));
           setWizDetectedIp(savedIp);
           setWizStep3Done(true);
-          setWizWifiMsg(`✅ Letreiro detectado online no Wi-Fi (IP ${savedIp})!`);
+          setWizWifiMsg(`✅ Letreiro detectado online na rede (IP ${savedIp})!`);
           scheduleWizAutoAdvance(3, 4, `✅ Letreiro conectado (${savedIp})! Avançando para 100%...`, 1700);
           return true;
         }
       }
 
-      const disc = await MatrixNative.discoverMatrixIp();
+      const disc = await discoverMatrixOnLan(() => MatrixNative.discoverMatrixIp());
       if (disc.found && disc.ip) {
         setConfig(prev => ({ ...prev, ip: disc.ip }));
         setWizDetectedIp(disc.ip);
@@ -1681,8 +2075,8 @@ export default function App() {
 
   // Conecta na rede 'Painel_Matrix' direto dentro do Card 3 (sem sair do app) e lista as redes 2.4 GHz
   const handleWizardConnectAp = async () => {
-    if (!Capacitor.isNativePlatform()) {
-      setWizWifiMsg("Conexão direta ao Painel_Matrix disponível no aplicativo Android.");
+    if (!isAndroidNative()) {
+      setWizWifiMsg("Conexão direta ao Painel_Matrix disponível no aplicativo Android (ou conecte pelo Wi-Fi do Windows em 192.168.4.1).");
       return;
     }
     if (wizWifiBusy !== 'idle') return;
@@ -1712,7 +2106,7 @@ export default function App() {
   };
 
   const handleWizardRescanAp = async () => {
-    if (!Capacitor.isNativePlatform() || wizWifiBusy !== 'idle') return;
+    if (!isAndroidNative() || wizWifiBusy !== 'idle') return;
     setWizWifiBusy('scanning');
     setWizWifiMsg("Atualizando lista de redes Wi-Fi 2.4 GHz...");
     try {
@@ -1788,10 +2182,10 @@ export default function App() {
     };
   }, [showTutorial, wizStep, wizStep3Done, wizApConnected, wizWifiBusy]);
 
-  // PASSO 4: Validação final blindada contra 5G (TRANSPORT_WIFI + Sincronização)
+  // PASSO 4: Validação final blindada contra 5G (TRANSPORT_WIFI + Sincronização SSOT)
   useEffect(() => {
     if (!showTutorial || wizStep !== 4) return;
-    if (Capacitor.isNativePlatform()) {
+    if (isAndroidNative()) {
       MatrixNative.disconnectMatrixAp().catch(() => {});
     }
     if (connStatus === 'success') {
@@ -1801,11 +2195,12 @@ export default function App() {
     const runFinalCheck = async () => {
       if (isConnectingRef.current || isScanningRadar) return;
       const candidateIp = (wizDetectedIp || config.ip).trim();
-      if (candidateIp && Capacitor.isNativePlatform()) {
+      if (candidateIp && isAndroidNative()) {
         try {
           const v = await MatrixNative.verifyLanBoard({ ip: candidateIp });
           if (v.ok) {
             setConfig(prev => ({ ...prev, ip: candidateIp }));
+            await pullConfigFromBoard(candidateIp, true);
             setConnStatus('success');
             fetchBoardStatus(candidateIp);
             localStorage.setItem("matrix_onboarding_done", "true");
@@ -1815,7 +2210,7 @@ export default function App() {
       }
       if (candidateIp) {
         handleTestConnection(candidateIp);
-      } else if (Capacitor.isNativePlatform()) {
+      } else if (hasNativeLanRadar()) {
         handleRadarDiscovery();
       }
     };
@@ -1865,8 +2260,32 @@ export default function App() {
       setUpdateState(prev => ({ ...prev, show: true, type: 'checking', notes: '' }));
     }
     try {
+      desktopOtaRef.current = null;
+      if (isDesktop) {
+        try {
+          const deskUpd = await checkDesktopOtaUpdate();
+          if (deskUpd && isNewerVersion(deskUpd.version, APP_VERSION)) {
+            desktopOtaRef.current = deskUpd;
+            setUpdateState({
+              show: true,
+              type: 'available',
+              version: deskUpd.version,
+              notes: deskUpd.notes,
+              downloadUrl: '',
+              isDirectApk: true,
+              progress: 0,
+              downloadedMb: '0.0',
+              totalMb: '?'
+            });
+            return;
+          }
+        } catch (deskErr) {
+          console.warn("[Desktop OTA] Fallback para API GitHub Releases:", deskErr);
+        }
+      }
+
       const githubApiUrl = "https://api.github.com/repos/danielcunhagit/matrix-hub-mobile/releases/latest";
-      const response = await CapacitorHttp.get({
+      const response = await platformHttp.get({
         url: githubApiUrl,
         headers: { 'Accept': 'application/vnd.github+json', 'Cache-Control': 'no-cache' }
       });
@@ -1874,10 +2293,11 @@ export default function App() {
       if (response.status === 200 && response.data?.tag_name) {
         const latestVersion = String(response.data.tag_name).replace(/^v/i, '').trim();
         const releaseNotes = response.data.body || 'Nova atualização disponível no GitHub!';
-        const apkAsset = Array.isArray(response.data.assets)
-          ? response.data.assets.find((a: any) => typeof a?.name === 'string' && a.name.toLowerCase().endsWith('.apk'))
-          : null;
-        const downloadUrl = apkAsset ? apkAsset.browser_download_url : (response.data.html_url || '');
+        const assets = Array.isArray(response.data.assets) ? response.data.assets : [];
+        const targetAsset = isDesktop
+          ? assets.find((a: any) => typeof a?.name === 'string' && (a.name.toLowerCase().endsWith('.exe') || a.name.toLowerCase().endsWith('.msi')))
+          : assets.find((a: any) => typeof a?.name === 'string' && a.name.toLowerCase().endsWith('.apk'));
+        const downloadUrl = targetAsset ? targetAsset.browser_download_url : (response.data.html_url || '');
 
         if (isNewerVersion(latestVersion, APP_VERSION)) {
           setUpdateState({
@@ -1886,7 +2306,7 @@ export default function App() {
             version: latestVersion,
             notes: releaseNotes,
             downloadUrl,
-            isDirectApk: Boolean(apkAsset),
+            isDirectApk: !isDesktop && Boolean(targetAsset),
             progress: 0,
             downloadedMb: '0.0',
             totalMb: '?'
@@ -1915,8 +2335,21 @@ export default function App() {
   }, []);
 
   const handleStartDownload = async () => {
-    if (!Capacitor.isNativePlatform() || !updateState.isDirectApk) {
-      window.open(updateState.downloadUrl, '_blank');
+    if (isDesktop && desktopOtaRef.current) {
+      setUpdateState(prev => ({ ...prev, type: 'downloading', progress: 1, downloadedMb: '0.0', totalMb: '...' }));
+      try {
+        await desktopOtaRef.current.downloadAndInstall((pct, dlMb, totMb) => {
+          setUpdateState(prev => ({ ...prev, progress: pct, downloadedMb: dlMb, totalMb: totMb }));
+        });
+        setUpdateState(prev => ({ ...prev, type: 'installing', progress: 100 }));
+      } catch (err: any) {
+        setUpdateState(prev => ({ ...prev, type: 'error', notes: err?.message || String(err) }));
+      }
+      return;
+    }
+
+    if (!isAndroidNative() || !updateState.isDirectApk) {
+      await openExternalLink(updateState.downloadUrl);
       setUpdateState(prev => ({ ...prev, show: false }));
       return;
     }
@@ -1983,18 +2416,19 @@ export default function App() {
       if (!config.news.enabled) return;
       setNewsError("");
       try {
-        const directRes = await CapacitorHttp.get({ url: "https://g1.globo.com/rss/g1/" });
+        const directRes = await platformHttp.get({ url: "https://g1.globo.com/rss/g1/" });
         if (directRes.status === 200 && typeof directRes.data === "string") {
-          const items = Array.from(directRes.data.matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>/g))
+          const rawXml: string = directRes.data;
+          const items = Array.from(rawXml.matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>/g))
             .slice(0, 3)
-            .map(m => m[1].replace("<![CDATA[", "").replace("]]>", "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim())
+            .map((m: RegExpMatchArray) => m[1].replace("<![CDATA[", "").replace("]]>", "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim())
             .filter(Boolean);
           if (items.length > 0) {
             setNewsPreview(items);
             return;
           }
         }
-        const fallbackRes = await CapacitorHttp.get({ url: "https://api.rss2json.com/v1/api.json?rss_url=https://g1.globo.com/rss/g1/" });
+        const fallbackRes = await platformHttp.get({ url: "https://api.rss2json.com/v1/api.json?rss_url=https://g1.globo.com/rss/g1/" });
         if (fallbackRes.status === 200 && fallbackRes.data?.items?.length) {
           setNewsPreview(fallbackRes.data.items.slice(0, 3).map((i: any) => i.title));
         } else {
@@ -2131,86 +2565,186 @@ export default function App() {
         </div>
       )}
 
-      <div style={{ display: "flex", flexDirection: "column", height: "100vh", backgroundColor: t.bgApp, color: t.textMain }}>
-        {/* HEADER MODERNO */}
-        <div style={{ paddingTop: "env(safe-area-inset-top)", backgroundColor: t.bgHeader, zIndex: 10, boxShadow: `0 4px 20px rgba(0,0,0,0.05)`, paddingBottom: "15px", position: "relative" }}>
-          <div style={{ padding: "20px 20px 0 20px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            
-            {/* NOVO BOTÃO SOBRE (No topo esquerdo) */}
-            <button 
-              onClick={() => handleTabChange("about")} 
-              style={{ width: isScrolled ? "32px" : "70px", height: "32px", display: "flex", alignItems: "center", justifyContent: "flex-start", background: "transparent", border: "none", color: activeTab === "about" ? t.accent : t.textMuted, transition: "all 0.3s ease", padding: 0 }}
-            >
-              <Info size={22} style={{ minWidth: "22px" }} />
-            </button>
-            
-            <div onClick={() => setShowSplash(true)} style={{ position: "relative", height: "30px", display: "flex", justifyContent: "center", alignItems: "center", flex: 1, cursor: "pointer", overflow: "hidden" }}>
-              <h2 style={{ position: "absolute", margin: 0, fontSize: "22px", color: t.accent, fontWeight: "800", letterSpacing: "-0.5px", textShadow: `0 0 10px ${t.accent}40`, opacity: isScrolled ? 0 : 1, transform: isScrolled ? "translateY(-25px)" : "translateY(0)", transition: "all 0.3s cubic-bezier(0.16, 1, 0.3, 1)" }}>
+      <div style={{ display: "flex", flexDirection: isDesktop ? "row" : "column", height: "100vh", backgroundColor: t.bgApp, color: t.textMain }}>
+        {isDesktop ? (
+          /* SIDEBAR LATERAL EXECUTIVA (WINDOWS DESKTOP) */
+          <aside style={{ width: "268px", flexShrink: 0, backgroundColor: t.bgHeader, borderRight: `1px solid ${t.border}`, display: "flex", flexDirection: "column", zIndex: 15 }}>
+            <div style={{ padding: "24px 20px 18px 20px", borderBottom: `1px solid ${t.border}`, display: "flex", flexDirection: "column", alignItems: "center", gap: "10px" }}>
+              <h2
+                onClick={() => setShowSplash(true)}
+                style={{ margin: 0, fontSize: "22px", color: t.accent, fontWeight: "800", letterSpacing: "-0.5px", textShadow: `0 0 10px ${t.accent}40`, cursor: "pointer" }}
+              >
                 MATRIX HUB
               </h2>
-              <h2 style={{ position: "absolute", margin: 0, fontSize: "18px", color: t.accent, fontWeight: "800", textTransform: "uppercase", letterSpacing: "1px", textShadow: `0 0 10px ${t.accent}40`, opacity: isScrolled ? 1 : 0, transform: isScrolled ? "translateY(0)" : "translateY(25px)", transition: "all 0.3s cubic-bezier(0.16, 1, 0.3, 1)" }}>
-                {TAB_INFO[activeTab].title}
-              </h2>
+              <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: connStatus === 'success' ? t.success : t.textMuted, fontWeight: "700", backgroundColor: `${connStatus === 'success' ? t.success : t.textMuted}15`, padding: "5px 12px", borderRadius: "20px" }}>
+                <Wifi size={13} />
+                <span>{connStatus === 'success' ? `Online (${config.ip})` : connStatus === 'testing' ? "Conectando..." : "Offline"}</span>
+              </div>
             </div>
-            
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: connStatus === 'success' ? t.success : t.textMuted, fontWeight: "700", backgroundColor: `${connStatus === 'success' ? t.success : t.textMuted}15`, padding: "6px", borderRadius: "20px", width: isScrolled ? "32px" : "70px", justifyContent: "center", transition: "all 0.3s ease", overflow: "hidden" }}>
-              <Wifi size={14} style={{ minWidth: "14px" }} /> 
-              <span style={{ display: isScrolled ? "none" : "block", whiteSpace: "nowrap" }}>
-                {connStatus === 'success' ? "Online" : "Offline"}
-              </span>
-            </div>
-          </div>
 
-          <div style={{ padding: "15px 20px 0 20px", display: "flex", gap: "8px" }}>
-            <input 
-              type="text" 
-              value={config.ip} 
-              disabled={connStatus === 'success' || connStatus === 'testing'}
-              onChange={e => { manualDisconnectRef.current = false; setConfig({...config, ip: e.target.value}); setConnStatus('idle'); }} 
-              placeholder="IP ou Radar Automático →" 
-              style={{ flex: 1, minWidth: 0, padding: "14px 14px", borderRadius: "12px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14.5px", fontWeight: "600", outline: "none", opacity: connStatus === 'success' ? 0.6 : 1 }} 
-            />
-            {connStatus !== 'success' && (
+            <div className="no-scrollbar" style={{ flex: 1, padding: "14px 12px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "5px" }}>
+              <div style={{ fontSize: "10px", fontWeight: "800", color: t.textMuted, padding: "4px 10px 6px 10px", letterSpacing: "0.6px" }}>
+                PAINÉIS DO LETREIRO
+              </div>
+              {[
+                { id: "weather", icon: CloudSun, label: "Clima", activeDot: config.weather.enabled },
+                { id: "news", icon: Newspaper, label: "Notícias", activeDot: config.news.enabled },
+                { id: "phrases", icon: MessageSquare, label: "Mensagens", activeDot: config.phrases.enabled || config.greetings.bomDia.enabled || config.greetings.boaTarde.enabled || config.greetings.boaNoite.enabled },
+                { id: "notifications", icon: Bell, label: "Avisos & Texto Diário", activeDot: config.jw.dailyEnabled || config.notif.enabled || Boolean(config.notif.musicEnabled) },
+                { id: "settings", icon: Settings, label: "Ajustes Visuais", activeDot: false },
+                { id: "about", icon: Info, label: "Sobre o Sistema", activeDot: false }
+              ].map(tab => {
+                const selected = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => handleTabChange(tab.id)}
+                    style={{ display: "flex", alignItems: "center", gap: "11px", padding: "11px 13px", borderRadius: "10px", border: `1px solid ${selected ? `${t.accent}45` : "transparent"}`, backgroundColor: selected ? `${t.accent}16` : "transparent", color: selected ? t.accent : t.textSub, fontWeight: selected ? "800" : "600", fontSize: "13px", textAlign: "left" }}
+                  >
+                    <tab.icon size={18} strokeWidth={selected ? 2.4 : 2} />
+                    <span style={{ flex: 1 }}>{tab.label}</span>
+                    {tab.activeDot && <span style={{ width: "7px", height: "7px", borderRadius: "50%", backgroundColor: t.toggleOnBg }} />}
+                  </button>
+                );
+              })}
+
               <button
-                disabled={connStatus === 'testing' || isScanningRadar}
-                onClick={handleRadarDiscovery}
-                title="Localizar letreiro automaticamente na rede Wi-Fi"
-                style={{ padding: "0 14px", backgroundColor: t.bgCardInner, color: t.accent, border: `1px solid ${t.accent}60`, borderRadius: "12px", display: "flex", alignItems: "center", justifyContent: "center" }}
+                onClick={() => setShowUrgentModal(true)}
+                style={{ marginTop: "10px", padding: "11px 13px", borderRadius: "10px", border: `1px dashed ${t.accent}70`, backgroundColor: `${t.accent}10`, color: t.accent, fontWeight: "800", fontSize: "12px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}
               >
-                <RadarIcon size={19} spinning={isScanningRadar} />
+                <Send size={14} /> Alerta Urgente (Bandeja)
               </button>
-            )}
-            <button 
-              onClick={() => {
-                if (connStatus === 'testing') return;
-                if (connStatus === 'success') {
-                  manualDisconnectRef.current = true;
-                  setConnStatus('idle');
-                  setTaskLog("Desconectado manualmente.");
-                  setTimeout(() => setTaskLog(""), 3000);
-                } else {
-                  manualDisconnectRef.current = false;
-                  handleTestConnection();
-                }
-              }} 
-              style={{ padding: "0 18px", backgroundColor: connStatus === 'success' ? t.success : t.accent, color: "#fff", border: "none", borderRadius: "12px", boxShadow: `0 4px 15px ${connStatus === 'success' ? t.success : t.accent}40` }} 
-            >
-              {connStatus === 'testing' ? <RefreshCw size={20} className="animate-spin" /> : connStatus === 'success' ? <Plug size={20} /> : <Wifi size={20} />}
-            </button>
-          </div>
+            </div>
 
-          <div style={{ display: "flex", justifyContent: "center", padding: "10px 24px 0 24px", fontSize: "11px", fontWeight: "600", minHeight: "15px" }}>
-            {taskLog && <span style={{ color: t.accent, animation: "fadeSlideUp 0.3s ease" }}>{taskLog}</span>}
+            <div style={{ padding: "16px 14px", borderTop: `1px solid ${t.border}`, backgroundColor: t.bgCardInner }}>
+              <label style={{ display: "block", fontSize: "10px", color: t.textMuted, fontWeight: "800", marginBottom: "7px", letterSpacing: "0.5px" }}>
+                CONEXÃO COM A PLACA
+              </label>
+              <div style={{ display: "flex", gap: "6px" }}>
+                <input
+                  type="text"
+                  value={config.ip}
+                  disabled={connStatus === 'success' || connStatus === 'testing'}
+                  onChange={e => { manualDisconnectRef.current = false; setConfig({ ...config, ip: e.target.value }); setConnStatus('idle'); }}
+                  placeholder="IP ou Radar →"
+                  style={{ flex: 1, minWidth: 0, padding: "10px 11px", borderRadius: "9px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCard, color: t.textMain, fontSize: "13px", fontWeight: "600", outline: "none", opacity: connStatus === 'success' ? 0.65 : 1 }}
+                />
+                {connStatus !== 'success' && (
+                  <button
+                    disabled={connStatus === 'testing' || isScanningRadar}
+                    onClick={handleRadarDiscovery}
+                    title="Localizar letreiro via Radar UDP (porta 8888)"
+                    style={{ padding: "0 11px", backgroundColor: t.bgCard, color: t.accent, border: `1px solid ${t.accent}60`, borderRadius: "9px", display: "flex", alignItems: "center", justifyContent: "center" }}
+                  >
+                    <RadarIcon size={17} spinning={isScanningRadar} />
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    if (connStatus === 'testing') return;
+                    if (connStatus === 'success') {
+                      manualDisconnectRef.current = true;
+                      setConnStatus('idle');
+                      setTaskLog("Desconectado manualmente.");
+                      setTimeout(() => setTaskLog(""), 3000);
+                    } else {
+                      manualDisconnectRef.current = false;
+                      handleTestConnection();
+                    }
+                  }}
+                  style={{ padding: "0 13px", backgroundColor: connStatus === 'success' ? t.success : t.accent, color: "#fff", border: "none", borderRadius: "9px" }}
+                >
+                  {connStatus === 'testing' ? <RefreshCw size={17} className="animate-spin" /> : connStatus === 'success' ? <Plug size={17} /> : <Wifi size={17} />}
+                </button>
+              </div>
+              <div style={{ minHeight: "16px", marginTop: "8px", textAlign: "center", fontSize: "11px", fontWeight: "700", color: t.accent }}>
+                {taskLog}
+              </div>
+            </div>
+
+            <div style={{ padding: "9px", textAlign: "center", fontSize: "10.5px", color: t.textMuted, borderTop: `1px solid ${t.border}`, fontWeight: "800", letterSpacing: "0.8px" }}>
+              VERSÃO {APP_VERSION} • WINDOWS
+            </div>
+          </aside>
+        ) : (
+          /* HEADER MODERNO (ANDROID MOBILE) */
+          <div style={{ paddingTop: "env(safe-area-inset-top)", backgroundColor: t.bgHeader, zIndex: 10, boxShadow: `0 4px 20px rgba(0,0,0,0.05)`, paddingBottom: "15px", position: "relative" }}>
+            <div style={{ padding: "20px 20px 0 20px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <button 
+                onClick={() => handleTabChange("about")} 
+                style={{ width: isScrolled ? "32px" : "70px", height: "32px", display: "flex", alignItems: "center", justifyContent: "flex-start", background: "transparent", border: "none", color: activeTab === "about" ? t.accent : t.textMuted, transition: "all 0.3s ease", padding: 0 }}
+              >
+                <Info size={22} style={{ minWidth: "22px" }} />
+              </button>
+              
+              <div onClick={() => setShowSplash(true)} style={{ position: "relative", height: "30px", display: "flex", justifyContent: "center", alignItems: "center", flex: 1, cursor: "pointer", overflow: "hidden" }}>
+                <h2 style={{ position: "absolute", margin: 0, fontSize: "22px", color: t.accent, fontWeight: "800", letterSpacing: "-0.5px", textShadow: `0 0 10px ${t.accent}40`, opacity: isScrolled ? 0 : 1, transform: isScrolled ? "translateY(-25px)" : "translateY(0)", transition: "all 0.3s cubic-bezier(0.16, 1, 0.3, 1)" }}>
+                  MATRIX HUB
+                </h2>
+                <h2 style={{ position: "absolute", margin: 0, fontSize: "18px", color: t.accent, fontWeight: "800", textTransform: "uppercase", letterSpacing: "1px", textShadow: `0 0 10px ${t.accent}40`, opacity: isScrolled ? 1 : 0, transform: isScrolled ? "translateY(0)" : "translateY(25px)", transition: "all 0.3s cubic-bezier(0.16, 1, 0.3, 1)" }}>
+                  {TAB_INFO[activeTab].title}
+                </h2>
+              </div>
+              
+              <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", color: connStatus === 'success' ? t.success : t.textMuted, fontWeight: "700", backgroundColor: `${connStatus === 'success' ? t.success : t.textMuted}15`, padding: "6px", borderRadius: "20px", width: isScrolled ? "32px" : "70px", justifyContent: "center", transition: "all 0.3s ease", overflow: "hidden" }}>
+                <Wifi size={14} style={{ minWidth: "14px" }} /> 
+                <span style={{ display: isScrolled ? "none" : "block", whiteSpace: "nowrap" }}>
+                  {connStatus === 'success' ? "Online" : "Offline"}
+                </span>
+              </div>
+            </div>
+
+            <div style={{ padding: "15px 20px 0 20px", display: "flex", gap: "8px" }}>
+              <input 
+                type="text" 
+                value={config.ip} 
+                disabled={connStatus === 'success' || connStatus === 'testing'}
+                onChange={e => { manualDisconnectRef.current = false; setConfig({...config, ip: e.target.value}); setConnStatus('idle'); }} 
+                placeholder="IP ou Radar Automático →" 
+                style={{ flex: 1, minWidth: 0, padding: "14px 14px", borderRadius: "12px", border: `1px solid ${t.borderInput}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14.5px", fontWeight: "600", outline: "none", opacity: connStatus === 'success' ? 0.6 : 1 }} 
+              />
+              {connStatus !== 'success' && (
+                <button
+                  disabled={connStatus === 'testing' || isScanningRadar}
+                  onClick={handleRadarDiscovery}
+                  title="Localizar letreiro automaticamente na rede Wi-Fi"
+                  style={{ padding: "0 14px", backgroundColor: t.bgCardInner, color: t.accent, border: `1px solid ${t.accent}60`, borderRadius: "12px", display: "flex", alignItems: "center", justifyContent: "center" }}
+                >
+                  <RadarIcon size={19} spinning={isScanningRadar} />
+                </button>
+              )}
+              <button 
+                onClick={() => {
+                  if (connStatus === 'testing') return;
+                  if (connStatus === 'success') {
+                    manualDisconnectRef.current = true;
+                    setConnStatus('idle');
+                    setTaskLog("Desconectado manualmente.");
+                    setTimeout(() => setTaskLog(""), 3000);
+                  } else {
+                    manualDisconnectRef.current = false;
+                    handleTestConnection();
+                  }
+                }} 
+                style={{ padding: "0 18px", backgroundColor: connStatus === 'success' ? t.success : t.accent, color: "#fff", border: "none", borderRadius: "12px", boxShadow: `0 4px 15px ${connStatus === 'success' ? t.success : t.accent}40` }} 
+              >
+                {connStatus === 'testing' ? <RefreshCw size={20} className="animate-spin" /> : connStatus === 'success' ? <Plug size={20} /> : <Wifi size={20} />}
+              </button>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "center", padding: "10px 24px 0 24px", fontSize: "11px", fontWeight: "600", minHeight: "15px" }}>
+              {taskLog && <span style={{ color: t.accent, animation: "fadeSlideUp 0.3s ease" }}>{taskLog}</span>}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* ÁREA COM ROLAGEM E GESTOS DE SWIPE */}
         <div className="no-scrollbar" 
              onScroll={(e) => setIsScrolled((e.target as HTMLDivElement).scrollTop > 45)}
-             onTouchStart={onTouchStartEvent}
-             onTouchMove={onTouchMoveEvent}
-             onTouchEnd={onTouchEndEvent}
-             style={{ flex: 1, overflowX: "hidden", overflowY: "auto", padding: "20px", paddingBottom: "100px", position: "relative", display: "flex", flexDirection: "column" }}>
+             onTouchStart={isDesktop ? undefined : onTouchStartEvent}
+             onTouchMove={isDesktop ? undefined : onTouchMoveEvent}
+             onTouchEnd={isDesktop ? undefined : onTouchEndEvent}
+             style={{ flex: 1, overflowX: "hidden", overflowY: "auto", padding: isDesktop ? "30px max(36px, calc((100% - 760px) / 2)) 44px" : "20px", paddingBottom: isDesktop ? "44px" : "100px", position: "relative", display: "flex", flexDirection: "column" }}>
           
           <div style={{ textAlign: "center", flexShrink: 0 }}>
             <h1
@@ -2658,19 +3192,21 @@ export default function App() {
                 )}
               </div>
 
-              {/* MÓDULO DE GRAVAÇÃO DE FIRMWARE VIA CABO USB OTG */}
+              {/* MÓDULO DE GRAVAÇÃO DE FIRMWARE VIA CABO USB (OTG / ESPTOOL) */}
               <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", marginBottom: "20px", boxShadow: `0 4px 15px rgba(0,0,0,0.02)`, border: `1px solid ${t.accent}40` }}>
                 <h3 style={{ fontSize: "12px", color: t.accent, margin: "0 0 10px 0", fontWeight: "800", display: "flex", alignItems: "center", gap: "6px" }}>
-                  <Cpu size={15}/> GRAVAR FIRMWARE VIA CABO USB (OTG)
+                  <Cpu size={15}/> {isDesktop ? "GRAVAR FIRMWARE VIA CABO USB (ESPTOOL)" : "GRAVAR FIRMWARE VIA CABO USB (OTG)"}
                 </h3>
                 <p style={{ fontSize: "12px", color: t.textSub, margin: "0 0 15px 0", lineHeight: "1.5", textAlign: "justify" }}>
-                  Inicie o assistente interativo passo a passo para conectar o cabo OTG, gravar ou atualizar o código do letreiro e validar o Wi-Fi até 100% sem precisar de computador.
+                  {isDesktop
+                    ? "Conecte a placa ESP8266 em uma porta USB do computador para gravar ou atualizar o firmware unificado v2.0.0 automaticamente."
+                    : "Inicie o assistente interativo passo a passo para conectar o cabo OTG, gravar ou atualizar o código do letreiro e validar o Wi-Fi até 100% sem precisar de computador."}
                 </p>
                 <button
                   onClick={handleOpenUsbModal}
                   style={{ width: "100%", padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "bold", fontSize: "13px", boxShadow: `0 4px 12px ${t.accent}40` }}
                 >
-                  Abrir Gravador USB OTG
+                  {isDesktop ? "Abrir Gravador USB (Windows)" : "Abrir Gravador USB OTG"}
                 </button>
               </div>
 
@@ -2697,29 +3233,29 @@ export default function App() {
               <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "15px", paddingBottom: "20px" }}>
                 <div style={{ backgroundColor: t.bgCard, padding: "20px", borderRadius: "16px", border: `1px solid ${t.border}`, lineHeight: "1.6", boxShadow: `0 4px 15px rgba(0,0,0,0.02)` }}>
                   <p style={{ margin: "0 0 15px 0", fontSize: "13px", color: t.textMain, textAlign: "justify" }}>
-                    O <strong>Matrix Hub</strong> é um ecossistema IoT híbrido de controle e orquestração para letreiros de matriz de LED (8x64) com ESP8266. Ele combina espelhamento em tempo real pelo celular com um motor 100% autônomo gravado em memória permanente (EEPROM).
+                    O <strong>Matrix Hub 2.0</strong> é um ecossistema IoT multiplataforma (<strong>Android & Windows Desktop</strong>) de controle e orquestração para letreiros de matriz de LED (8x64) com ESP8266. Combina transição contínua em tempo real entre computador e celular com um motor 100% autônomo gravado em memória permanente (EEPROM).
                   </p>
                   
                   <h3 style={{ fontSize: "13px", color: t.accent, borderBottom: `1px solid ${t.borderInput}`, paddingBottom: "5px", marginBottom: "10px", fontWeight: "800", textAlign: "center" }}>🚀 Principais Funcionalidades</h3>
                   <ul style={{ margin: 0, paddingLeft: "20px", fontSize: "13px", color: t.textSub, display: "flex", flexDirection: "column", gap: "8px" }}>
-                    <li><strong style={{ color: t.textMain }}>Clima em Tempo Real:</strong> Integração com OpenWeatherMap exibindo estação atual, mínima e máxima do dia e ícones climáticos animados.</li>
-                    <li><strong style={{ color: t.textMain }}>Portal G1 & Texto Diário:</strong> Coleta HTTPS direta pela própria placa ESP8266 das manchetes do G1 e da biblioteca JW.org com virada automática de data via NTP.</li>
-                    <li><strong style={{ color: t.textMain }}>Alertas & Modo Musical:</strong> Espelha mensagens de WhatsApp, App Territórios (PWA), SMS, Telegram e E-mails com limpeza automática ao ler, além de exibir faixas do Spotify/YouTube Music com nota musical animada no relógio.</li>
-                    <li><strong style={{ color: t.textMain }}>Mensagens, Brilho & Modo Noturno:</strong> Saudações por horário, playlist de até 15 avisos, ajuste de intensidade (0–15) e redução automática para o brilho mínimo de madrugada.</li>
+                    <li><strong style={{ color: t.textMain }}>Handoff Contínuo PC ↔ Celular:</strong> A placa atua como fonte única da verdade (SSOT), espelhando ajustes instantaneamente entre o Windows e o Android sem sobrescritas.</li>
+                    <li><strong style={{ color: t.textMain }}>Clima, Portal G1 & Texto Diário:</strong> Coleta direta pela própria placa ESP8266 da estação OpenWeatherMap (atual + mín/máx), manchetes do G1 e biblioteca JW.org via NTP.</li>
+                    <li><strong style={{ color: t.textMain }}>Alertas & Modo Musical:</strong> Espelha mensagens de WhatsApp, App Territórios (PWA), SMS, Telegram, E-mails e Entregas com limpeza automática ao ler, além de faixas do Spotify/YouTube Music.</li>
+                    <li><strong style={{ color: t.textMain }}>Mensagens, Brilho & Modo Noturno:</strong> Saudações por horário, playlist de até 15 avisos, ajuste fino de brilho (0–15) e redução automática de madrugada.</li>
                   </ul>
 
                   <h3 style={{ fontSize: "13px", color: t.accent, borderBottom: `1px solid ${t.borderInput}`, paddingBottom: "5px", marginTop: "20px", marginBottom: "10px", fontWeight: "800", textAlign: "center" }}>🛠️ Ferramentas Integradas</h3>
                   <ul style={{ margin: 0, paddingLeft: "20px", fontSize: "13px", color: t.textSub, display: "flex", flexDirection: "column", gap: "8px" }}>
-                    <li><strong style={{ color: t.textMain }}>Gravação Direta USB OTG:</strong> Firmware oficial embutido no app para instalar ou atualizar o letreiro pelo cabo USB do celular, sem precisar de computador.</li>
-                    <li><strong style={{ color: t.textMain }}>Cofre Multi-Wi-Fi (Casa & Trabalho):</strong> Memoriza até 5 redes visitadas e reconecta automaticamente no sinal disponível ao ligar na tomada.</li>
-                    <li><strong style={{ color: t.textMain }}>Pixel Art & Widget Android:</strong> 11 animações clássicas no relógio (Tetris, Pac-Man, Pong, Invader) e Widget nativo de envio rápido na tela inicial.</li>
-                    <li><strong style={{ color: t.textMain }}>Auto-Atualização Remota (OTA):</strong> Verifica, baixa e instala novas versões publicadas no GitHub Releases diretamente pela interface.</li>
+                    <li><strong style={{ color: t.textMain }}>Gravador USB OTG & Desktop:</strong> Firmware oficial unificado para gravação física tanto pelo cabo USB do celular (SLIP) quanto pelo PC (esptool).</li>
+                    <li><strong style={{ color: t.textMain }}>Cofre Multi-Wi-Fi (Casa & Trabalho):</strong> Memoriza até 5 redes visitadas na EEPROM com reconexão autônoma e provisionamento In-App.</li>
+                    <li><strong style={{ color: t.textMain }}>Pixel Art, Widget & System Tray:</strong> 11 animações clássicas no relógio (Tetris, Pac-Man, Pong, Invader), Widget nativo no Android e Bandeja do Sistema no Windows.</li>
+                    <li><strong style={{ color: t.textMain }}>Auto-Atualização Remota (OTA):</strong> Verifica, baixa e instala novas versões publicadas no GitHub Releases no celular e no computador.</li>
                   </ul>
                 </div>
               </div>
 
-              {/* BOTÕES FIXOS NA BASE DA TELA SOBRE (Corrigido para não vazar texto) */}
-              <div style={{ position: "sticky", bottom: "-100px", margin: "0 -20px -100px -20px", padding: "10px 20px 100px 20px", backgroundColor: t.bgApp, zIndex: 5 }}>
+              {/* BOTÕES FIXOS NA BASE DA TELA SOBRE */}
+              <div style={isDesktop ? { marginTop: "auto", paddingTop: "10px" } : { position: "sticky", bottom: "-100px", margin: "0 -20px -100px -20px", padding: "10px 20px 100px 20px", backgroundColor: t.bgApp, zIndex: 5 }}>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                   <button onTouchStart={(e:any) => e.currentTarget.style.transform = "scale(0.92)"} onTouchEnd={(e:any) => e.currentTarget.style.transform = "scale(1)"} onClick={() => setShowChangelog(true)} style={{ padding: "14px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "12px", fontWeight: "700", display: "flex", flexDirection: "column", alignItems: "center", gap: "5px", fontSize: "12px", transition: "transform 0.15s ease" }}>
                     <Info size={20} color={t.accent} /> Versão {APP_VERSION}
@@ -2741,8 +3277,14 @@ export default function App() {
 
           {activeTab === "notifications" && (
             <div className={slideAnim} key="notifications">
+              {isDesktop && (
+                <div style={{ backgroundColor: `${t.accent}14`, padding: "13px 16px", borderRadius: "14px", marginBottom: "18px", border: `1px solid ${t.accent}45`, fontSize: "12px", color: t.textSub, lineHeight: "1.5" }}>
+                  <strong style={{ color: t.accent }}>💻 Modo Windows Desktop:</strong> O <strong>Texto Diário (JW.org)</strong> é sincronizado diretamente com a EEPROM do letreiro por aqui. Já os alertas de aplicativos (WhatsApp, SMS, E-mails) e o Modo Musical operam automaticamente em 2º plano pelo aplicativo Android.
+                </div>
+              )}
+
               {/* ALERTA INTELIGENTE DE PERMISSÃO/SERVIÇO ANDROID (OCULTO QUANDO JÁ ATIVO E CONECTADO) */}
-              {Capacitor.isNativePlatform() && notifDiag.checked && (!notifDiag.granted || !notifDiag.connected) && (
+              {isAndroidNative() && notifDiag.checked && (!notifDiag.granted || !notifDiag.connected) && (
                 <div className="animate-slide-up" style={{ backgroundColor: t.bgCard, padding: "16px 18px", borderRadius: "16px", marginBottom: "20px", border: `1px solid ${!notifDiag.granted ? t.error : t.accent}`, boxShadow: `0 4px 15px rgba(0,0,0,0.04)` }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
                     <span style={{ fontSize: "12px", fontWeight: "800", color: !notifDiag.granted ? t.error : t.accent, display: "flex", alignItems: "center", gap: "6px" }}>
@@ -2800,20 +3342,23 @@ export default function App() {
                     <div style={{ marginTop: "4px" }}><strong>Sessões de Mídia Agora:</strong> <span style={{ color: t.accent }}>{notifDiag.activeMediaInfo || "Nenhuma"}</span></div>
                   </div>
 
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "12px" }}>
-                    <button disabled={isRebindingSvc} onClick={handleForceServiceRebind} style={{ padding: "10px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "9px", fontSize: "11px", fontWeight: "800" }}>
-                      {isRebindingSvc ? "Reconectando..." : "🔄 Forçar Rebind Serviço"}
-                    </button>
-                    <button onClick={() => { if (Capacitor.isNativePlatform()) MatrixNative.openAppBatterySettings().catch(() => {}); }} style={{ padding: "10px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "9px", fontSize: "11px", fontWeight: "700" }}>
-                      🔋 Bateria / App Android
-                    </button>
-                  </div>
+                  {isAndroidNative() && (
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "12px" }}>
+                      <button disabled={isRebindingSvc} onClick={handleForceServiceRebind} style={{ padding: "10px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "9px", fontSize: "11px", fontWeight: "800" }}>
+                        {isRebindingSvc ? "Reconectando..." : "🔄 Forçar Rebind Serviço"}
+                      </button>
+                      <button onClick={() => { MatrixNative.openAppBatterySettings().catch(() => {}); }} style={{ padding: "10px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "9px", fontSize: "11px", fontWeight: "700" }}>
+                        🔋 Bateria / App Android
+                      </button>
+                    </div>
+                  )}
 
                   {/* 2. BANCADA COMPLETA DE TESTES DO LETREIRO */}
                   <label style={{ display: "block", fontSize: "10.5px", color: t.textMuted, fontWeight: "800", marginBottom: "8px", textTransform: "uppercase" }}>
                     Testar Funções Ponta a Ponta no Letreiro
                   </label>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "7px", marginBottom: "12px" }}>
+                    <button onClick={() => runDiagBoardTest('ssot_pull')} style={{ gridColumn: "span 2", padding: "9px", backgroundColor: `${t.success}20`, color: t.success, border: `1px solid ${t.success}60`, borderRadius: "8px", fontSize: "11px", fontWeight: "800" }}>🔄 Testar Leitura SSOT da EEPROM (get_config)</button>
                     <button onClick={() => runDiagBoardTest('native_os_notif')} style={{ padding: "9px", backgroundColor: `${t.accent}20`, color: t.accent, border: `1px solid ${t.accent}50`, borderRadius: "8px", fontSize: "11px", fontWeight: "800" }}>🔔 Alerta Real Android</button>
                     <button onClick={() => runDiagBoardTest('wpp_alert')} style={{ padding: "9px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "8px", fontSize: "11px", fontWeight: "700" }}>💬 Simular WhatsApp</button>
                     <button onClick={() => runDiagBoardTest('music_play')} style={{ padding: "9px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "8px", fontSize: "11px", fontWeight: "700" }}>🎵 Play Música (1x)</button>
@@ -2839,7 +3384,7 @@ export default function App() {
                     <span style={{ fontSize: "10.5px", color: t.textMuted, fontWeight: "800" }}>CONSOLE NATIVO (ÚLTIMOS 15 EVENTOS)</span>
                     <button
                       onClick={async () => {
-                        if (Capacitor.isNativePlatform()) {
+                        if (isAndroidNative()) {
                           await MatrixNative.clearNotifDiagLogs();
                           refreshNotifDiag();
                         }
@@ -2929,26 +3474,79 @@ export default function App() {
 
         </div>
 
-        {/* BOTTOM NAV BAR */}
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}`, paddingBottom: "env(safe-area-inset-bottom)", zIndex: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-around", padding: "12px 5px" }}>
-            {[
-              { id: "weather", icon: CloudSun, label: "Clima" },
-              { id: "news", icon: Newspaper, label: "Notícias" },
-              { id: "phrases", icon: MessageSquare, label: "Mensagens" },
-              { id: "notifications", icon: Bell, label: "Avisos" },
-              { id: "settings", icon: Settings, label: "Ajustes" }
-            ].map(tab => (
-              <button 
-                key={tab.id} onClick={() => handleTabChange(tab.id)} 
-                style={{ background: "transparent", border: "none", display: "flex", flexDirection: "column", alignItems: "center", gap: "6px", color: activeTab === tab.id ? t.accent : t.textMuted, transition: "color 0.3s" }}
-              >
-                <tab.icon size={22} strokeWidth={activeTab === tab.id ? 2.5 : 2} /> 
-                <span style={{ fontSize: "10px", fontWeight: activeTab === tab.id ? "800" : "600" }}>{tab.label}</span>
-              </button>
-            ))}
+        {/* BOTTOM NAV BAR (EXCLUSIVA MOBILE) */}
+        {!isDesktop && (
+          <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, backgroundColor: t.bgHeader, borderTop: `1px solid ${t.border}`, paddingBottom: "env(safe-area-inset-bottom)", zIndex: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-around", padding: "12px 5px" }}>
+              {[
+                { id: "weather", icon: CloudSun, label: "Clima" },
+                { id: "news", icon: Newspaper, label: "Notícias" },
+                { id: "phrases", icon: MessageSquare, label: "Mensagens" },
+                { id: "notifications", icon: Bell, label: "Avisos" },
+                { id: "settings", icon: Settings, label: "Ajustes" }
+              ].map(tab => (
+                <button 
+                  key={tab.id} onClick={() => handleTabChange(tab.id)} 
+                  style={{ background: "transparent", border: "none", display: "flex", flexDirection: "column", alignItems: "center", gap: "6px", color: activeTab === tab.id ? t.accent : t.textMuted, transition: "color 0.3s" }}
+                >
+                  <tab.icon size={22} strokeWidth={activeTab === tab.id ? 2.5 : 2} /> 
+                  <span style={{ fontSize: "10px", fontWeight: activeTab === tab.id ? "800" : "600" }}>{tab.label}</span>
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
+
+        {/* MODAL DE MENSAGEM URGENTE (BANDEJA DO WINDOWS / ATALHO DESKTOP) */}
+        {showUrgentModal && (
+          <div
+            onClick={() => setShowUrgentModal(false)}
+            style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.8)", zIndex: 10003, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(6px)" }}
+          >
+            <div
+              onClick={e => e.stopPropagation()}
+              className="animate-slide-up"
+              style={{ backgroundColor: t.bgCard, padding: "26px 22px", borderRadius: "18px", width: "90%", maxWidth: "430px", border: `1px solid ${t.accent}`, boxShadow: "0 25px 50px rgba(0,0,0,0.45)", display: "flex", flexDirection: "column", gap: "16px" }}
+            >
+              <div style={{ textAlign: "center" }}>
+                <h2 style={{ margin: "0 0 6px 0", color: t.accent, fontSize: "19px", fontWeight: "800" }}>
+                  ⚡ Enviar Mensagem Urgente
+                </h2>
+                <p style={{ margin: 0, color: t.textSub, fontSize: "12.5px", lineHeight: "1.45" }}>
+                  Interrompe o ciclo atual do letreiro imediatamente para exibir seu aviso (sem alterar a playlist salva).
+                </p>
+              </div>
+
+              <input
+                autoFocus
+                type="text"
+                value={urgentText}
+                onChange={e => setUrgentText(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Enter") handleSendUrgentFromModal();
+                  if (e.key === "Escape") setShowUrgentModal(false);
+                }}
+                placeholder="Digite o alerta e pressione Enter..."
+                style={{ width: "100%", padding: "14px", borderRadius: "10px", border: `2px solid ${t.accent}`, backgroundColor: t.bgCardInner, color: t.textMain, fontSize: "14px", outline: "none", boxSizing: "border-box" }}
+              />
+
+              <div style={{ display: "flex", gap: "10px" }}>
+                <button
+                  onClick={() => setShowUrgentModal(false)}
+                  style={{ flex: 1, padding: "13px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "10px", fontWeight: "700", fontSize: "13px" }}
+                >
+                  Cancelar
+                </button>
+                <button
+                  onClick={handleSendUrgentFromModal}
+                  style={{ flex: 1.3, padding: "13px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "800", fontSize: "13px" }}
+                >
+                  Exibir Agora
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* MODAL DE ESQUECER WI-FI COM ANIMAÇÃO */}
         {showResetModal && (
@@ -2985,7 +3583,7 @@ export default function App() {
         )}
 
         {/* MODAL AUTOMÁTICO DE PERMISSÃO / SERVIÇO ANDROID */}
-        {showNotifPermModal && Capacitor.isNativePlatform() && (!notifDiag.granted || !notifDiag.connected) && (
+        {showNotifPermModal && isAndroidNative() && (!notifDiag.granted || !notifDiag.connected) && (
           <div
             onClick={() => { dismissedPermModalRef.current = true; setShowNotifPermModal(false); }}
             style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.8)", zIndex: 10002, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(6px)" }}
@@ -3104,7 +3702,7 @@ export default function App() {
                     </button>
                     {updateState.type === 'error' && updateState.downloadUrl && (
                       <button
-                        onClick={() => { window.open(updateState.downloadUrl, '_blank'); setUpdateState(prev => ({ ...prev, show: false })); }}
+                        onClick={() => { openExternalLink(updateState.downloadUrl); setUpdateState(prev => ({ ...prev, show: false })); }}
                         style={{ flex: 1.3, padding: "14px", backgroundColor: t.accent, color: "#fff", border: "none", borderRadius: "10px", fontWeight: "800", fontSize: "13px" }}
                       >
                         Baixar no Navegador
@@ -3504,12 +4102,14 @@ export default function App() {
                             </button>
                           ) : (
                             <div style={{ display: "flex", gap: "8px", marginTop: "10px" }}>
-                              <button
-                                onClick={() => { if (Capacitor.isNativePlatform()) MatrixNative.openWifiSettings().catch(() => {}); }}
-                                style={{ flex: 1, padding: "10px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "8px", fontWeight: "700", fontSize: "11.5px" }}
-                              >
-                                Abrir Ajustes Wi-Fi
-                              </button>
+                              {isAndroidNative() && (
+                                <button
+                                  onClick={() => { MatrixNative.openWifiSettings().catch(() => {}); }}
+                                  style={{ flex: 1, padding: "10px", backgroundColor: t.bgCardInner, color: t.textMain, border: `1px solid ${t.borderInput}`, borderRadius: "8px", fontWeight: "700", fontSize: "11.5px" }}
+                                >
+                                  Abrir Ajustes Wi-Fi
+                                </button>
+                              )}
                               <button
                                 onClick={() => checkWizardLanSilently(true)}
                                 style={{ flex: 1, padding: "10px", backgroundColor: t.bgCardInner, color: t.accent, border: `1px solid ${t.accent}50`, borderRadius: "8px", fontWeight: "800", fontSize: "11.5px" }}
@@ -3732,12 +4332,12 @@ export default function App() {
 
               <div className="no-scrollbar" style={{ flex: 1, padding: "15px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "10px", backgroundColor: t.bgApp }}>
                 {[
-                  { title: "Interface", desc: "React + TypeScript", version: "v19.2 / v6.0", icon: "⚛️" },
-                  { title: "Estilização", desc: "CSS-in-JS + Lucide", version: "v1.29", icon: "🎨" },
-                  { title: "Motor Nativo", desc: "Capacitor + Java Android", version: "v8.5", icon: "📱" },
-                  { title: "Gravação Física", desc: "USB Serial OTG (SLIP)", version: "v3.8.0", icon: "🔌" },
-                  { title: "Comunicação", desc: "REST HTTP/1.1 + UDP", version: "Port 80 / 8888", icon: "📡" },
-                  { title: "Hardware & Core", desc: "ESP8266 + MAX7219 8x64", version: "EEPROM MBA", icon: "⚙️" }
+                  { title: "Interface Unificada", desc: "React + TypeScript + Vite", version: "v19.2 / v6.0", icon: "⚛️" },
+                  { title: "Design & Pixel Art", desc: "CSS-in-JS + Lucide Icons", version: "v1.29", icon: "🎨" },
+                  { title: "Motores Nativos", desc: "Capacitor 8 & Tauri 2", version: "Java / Rust", icon: "📱" },
+                  { title: "Gravação Física", desc: "USB OTG (SLIP) & esptool", version: "Android / Win", icon: "🔌" },
+                  { title: "Sync Bidirecional", desc: "REST HTTP/1.1 + Radar UDP", version: "Port 80 / 8888", icon: "📡" },
+                  { title: "Hardware & Core", desc: "ESP8266 + MAX7219 8x64", version: "EEPROM SSOT", icon: "⚙️" }
                 ].map((item, i) => (
                   <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "15px", backgroundColor: t.bgCard, borderRadius: "12px", border: `1px solid ${t.borderInput}`, boxShadow: "0 2px 4px rgba(0,0,0,0.02)" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>

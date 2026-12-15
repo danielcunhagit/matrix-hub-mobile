@@ -30,3 +30,8 @@ key.properties
 Keystore_Oficial/
 android/app/release/*.apk
 android/app/build/
+
+# Artefatos Rust / Tauri Desktop (Windows) & Chaves Privadas OTA
+src-tauri/target/
+src-tauri/gen/schemas/
+*.key
