@@ -46,23 +46,33 @@ interface BoardTelemetry {
   jwReady: boolean;
 }
 
-const APP_VERSION = "2.0.0";
+const APP_VERSION = "2.0.1";
 
 const RELEASE_HISTORY = [
   {
-    version: "2.0.0",
+    version: "2.0.1",
     tag: "ATUAL",
+    subtitle: "Cabeçalho Fixo Windows, Auto-Rebind Silencioso Android & Estabilidade SSOT",
+    items: [
+      { title: "Cabeçalho Fixo na Rolagem (Windows Desktop)", desc: "Título e subtítulo do painel ativo permanecem fixados no topo da tela durante a rolagem com acabamento translúcido e retorno automático ao topo na troca de abas." },
+      { title: "Verificação Inteligente de 2º Plano (Android)", desc: "Reconexão silenciosa automática pós-Splash sem falso alerta de serviço pendente, exibindo aviso apenas quando necessário e com janela de silêncio (snooze)." },
+      { title: "Blindagem Anti-Loop & Memória Flash ESP8266", desc: "Assinatura determinística das 5 abas e verificação byte a byte na EEPROM sem estouro de pilha, eliminando gravações e logs repetitivos entre PC e celular." }
+    ]
+  },
+  {
+    version: "2.0.0",
+    tag: "ANTERIOR",
     subtitle: "Ecossistema Unificado Android & Windows + Sync Bidirecional",
     items: [
       { title: "Transição Contínua PC ↔ Celular (Seamless Handoff)", desc: "A EEPROM do letreiro atua como fonte única da verdade (get_config + revisão em tempo real), sincronizando ajustes entre Windows e Android sem conflitos." },
-      { title: "Paridade Visual & Sidebar Desktop", desc: " Código único React 19 para Android e Windows Desktop com Sidebar lateral, brilho (0–15), Modo Noturno, 15 mensagens, Texto Diário e Cofre Multi-Wi-Fi." },
+      { title: "Paridade Visual & Sidebar Desktop", desc: "Código único React 19 para Android e Windows Desktop com Sidebar lateral, brilho (0–15), Modo Noturno, 15 mensagens, Texto Diário e Cofre Multi-Wi-Fi." },
       { title: "Bandeja do Windows & Motor Autônomo Livre", desc: "Atalhos rápidos de ícone e alerta urgente no System Tray do Windows sem bloquear o ciclo da placa nem cortar notificações/músicas do celular." },
       { title: "Firmware Único OTG & esptool", desc: "Binário unificado compatível simultaneamente com gravação via cabo USB OTG no Android (SLIP) e USB Serial no Windows (esptool)." }
     ]
   },
   {
     version: "1.1.2",
-    tag: "ANTERIOR",
+    tag: "HISTÓRICO",
     subtitle: "Provisionamento Wi-Fi In-App, Cartão Único & Blindagem 5G",
     items: [
       { title: "Assistente & Gravador OTG em Cartão Único", desc: "Fluxo interativo focado em uma etapa por vez (0% a 100%) com validação visual automática, unificado ao Gravador USB OTG." },
@@ -605,6 +615,7 @@ export default function App() {
   const [slideAnim, setSlideAnim] = useState('tab-anim');
   const [touchStart, setTouchStart] = useState<{x: number, y: number} | null>(null);
   const [touchEnd, setTouchEnd] = useState<{x: number, y: number} | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const MAIN_TABS = ["weather", "news", "phrases", "notifications", "settings"];
 
   const handleTabChange = (newTab: string) => {
@@ -615,6 +626,8 @@ export default function App() {
     } else {
       setSlideAnim('tab-anim'); 
     }
+    setIsScrolled(false);
+    scrollContainerRef.current?.scrollTo({ top: 0 });
     setActiveTab(newTab);
   };
 
@@ -734,6 +747,10 @@ export default function App() {
     try {
       const status = await MatrixNative.checkNotifStatus();
       setNotifDiag({ ...status, checked: true });
+      if (status.granted && status.connected) {
+        localStorage.removeItem("matrix_notif_modal_snooze_until");
+        setShowNotifPermModal(false);
+      }
     } catch (e: any) {
       setNotifDiag(prev => ({ ...prev, checked: true, connected: false, lastLog: `Erro ponte nativa: ${e?.message || String(e)}` }));
     }
@@ -857,11 +874,21 @@ export default function App() {
     }
   };
 
+  const NOTIF_MODAL_SNOOZE_KEY = "matrix_notif_modal_snooze_until";
+  const autoRebindAttemptedRef = useRef(false);
+
+  const dismissNotifPermModal = () => {
+    dismissedPermModalRef.current = true;
+    // Se a permissão já está ativa no Android, silencia lembretes por 7 dias; se desativada, por 24h
+    const snoozeMs = notifDiag.granted ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+    localStorage.setItem(NOTIF_MODAL_SNOOZE_KEY, String(Date.now() + snoozeMs));
+    setShowNotifPermModal(false);
+  };
+
   useEffect(() => {
     refreshNotifDiag();
     const onVisible = () => {
       if (document.visibilityState === "visible") {
-        dismissedPermModalRef.current = false;
         refreshNotifDiag();
       }
     };
@@ -876,21 +903,6 @@ export default function App() {
       if (pollTimer) clearInterval(pollTimer);
     };
   }, [activeTab]);
-
-  useEffect(() => {
-    if (!isAndroidNative() || !notifDiag.checked || showSplash || showTutorial) {
-      return;
-    }
-    const needsAttention = !notifDiag.granted || !notifDiag.connected;
-    if (!needsAttention) {
-      setShowNotifPermModal(false);
-      dismissedPermModalRef.current = false;
-      return;
-    }
-    if (!dismissedPermModalRef.current) {
-      setShowNotifPermModal(true);
-    }
-  }, [notifDiag.checked, notifDiag.granted, notifDiag.connected, showSplash, showTutorial]);
 
   useEffect(() => {
     if (isAndroidNative()) {
@@ -930,6 +942,118 @@ export default function App() {
   const configLatestRef = useRef(config);
   configLatestRef.current = config;
   const notifBoardConfiguredRef = useRef(false);
+  const lastSyncedSignatureRef = useRef<string>("");
+  const hasSeededNotifOnceRef = useRef(false);
+
+  // Valida o serviço Android pós-Splash com auto-rebind silencioso antes de considerar exibir o modal
+  useEffect(() => {
+    if (!isAndroidNative() || showSplash || showTutorial) return;
+    const usesBgService = config.notif.enabled || Boolean(config.notif.musicEnabled);
+    if (!usesBgService) {
+      setShowNotifPermModal(false);
+      return;
+    }
+
+    let cancelled = false;
+    const verifyServicePostSplash = async () => {
+      try {
+        let status = await MatrixNative.checkNotifStatus();
+        if (cancelled) return;
+        setNotifDiag({ ...status, checked: true });
+
+        if (status.granted && !status.connected && !autoRebindAttemptedRef.current) {
+          autoRebindAttemptedRef.current = true;
+          console.info("[Notif Guard] Permissão ativa com serviço desconectado; tentando rebind silencioso...");
+          await MatrixNative.forceRebindNotifService();
+          await new Promise(r => setTimeout(r, 850));
+          if (cancelled) return;
+          status = await MatrixNative.checkNotifStatus();
+          if (cancelled) return;
+          setNotifDiag({ ...status, checked: true });
+        }
+
+        if (status.granted && status.connected) {
+          localStorage.removeItem(NOTIF_MODAL_SNOOZE_KEY);
+          setShowNotifPermModal(false);
+          return;
+        }
+
+        const snoozeUntil = Number(localStorage.getItem(NOTIF_MODAL_SNOOZE_KEY) || "0");
+        if (dismissedPermModalRef.current || Date.now() < snoozeUntil) {
+          return;
+        }
+        setShowNotifPermModal(true);
+      } catch (err) {
+        console.warn("[Notif Guard] Falha ao verificar status de segundo plano:", err);
+      }
+    };
+
+    const timer = window.setTimeout(verifyServicePostSplash, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showSplash, showTutorial, config.notif.enabled, config.notif.musicEnabled]);
+
+  const normalizeSigText = (s: string) =>
+    s ? s.replace(/\[/g, "(").replace(/\]/g, ")").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toUpperCase() : "";
+
+  const buildBoardConfigSignature = (c: typeof defaultConfig): string =>
+    JSON.stringify({
+      general: {
+        cycleInterval: c.general.cycleInterval,
+        clockSlide: Boolean(c.general.clockSlide),
+        showSeconds: Boolean(c.general.showSeconds),
+        scrollSpeed: c.general.scrollSpeed,
+        clockIcon: c.general.clockIcon,
+        brightness: c.general.brightness ?? 3,
+        nightModeEnabled: Boolean(c.general.nightModeEnabled),
+        nightStartHour: c.general.nightStartHour ?? 22,
+        nightEndHour: c.general.nightEndHour ?? 7
+      },
+      weather: {
+        enabled: Boolean(c.weather.enabled),
+        apiKey: c.weather.apiKey.trim(),
+        cityNameOnly: normalizeSigText(c.weather.cityNameOnly),
+        lat: c.weather.lat.trim(),
+        lon: c.weather.lon.trim(),
+        showCity: Boolean(c.weather.showCity),
+        showTemp: Boolean(c.weather.showTemp),
+        showDesc: Boolean(c.weather.showDesc),
+        showMinMax: Boolean(c.weather.showMinMax)
+      },
+      news: {
+        enabled: Boolean(c.news.enabled),
+        newsUpdateInterval: c.news.newsUpdateInterval
+      },
+      phrases: {
+        enabled: Boolean(c.phrases.enabled),
+        randomOrder: Boolean(c.phrases.randomOrder),
+        list: c.phrases.list.slice(0, 15).map(p => normalizeSigText(p.text)).filter(Boolean)
+      },
+      greetings: {
+        bomDia: { enabled: Boolean(c.greetings.bomDia.enabled), text: c.greetings.bomDia.text.trim() },
+        boaTarde: { enabled: Boolean(c.greetings.boaTarde.enabled), text: c.greetings.boaTarde.text.trim() },
+        boaNoite: { enabled: Boolean(c.greetings.boaNoite.enabled), text: c.greetings.boaNoite.text.trim() }
+      },
+      notif: {
+        enabled: Boolean(c.notif.enabled),
+        musicEnabled: Boolean(c.notif.musicEnabled),
+        apps: {
+          "com.whatsapp": Boolean(c.notif.apps["com.whatsapp"]),
+          sms: Boolean(c.notif.apps["sms"]),
+          gmail: Boolean(c.notif.apps["gmail"]),
+          outlook: Boolean(c.notif.apps["outlook"]),
+          territorios: Boolean(c.notif.apps["territorios"]),
+          telegram: Boolean(c.notif.apps["telegram"]),
+          ifood: Boolean(c.notif.apps["ifood"]),
+          mercadolivre: Boolean(c.notif.apps["mercadolivre"])
+        }
+      },
+      jw: {
+        dailyEnabled: Boolean(c.jw.dailyEnabled)
+      }
+    });
 
   useEffect(() => {
     document.documentElement.style.setProperty('--accent', t.accent);
@@ -999,7 +1123,11 @@ export default function App() {
     return listenDesktopEvents({
       onTrayIconChange: async (newIcon) => {
         skipNextBoardSyncRef.current = true;
-        setConfig(prev => ({ ...prev, general: { ...prev.general, clockIcon: newIcon } }));
+        setConfig(prev => {
+          const next = { ...prev, general: { ...prev.general, clockIcon: newIcon } };
+          lastSyncedSignatureRef.current = buildBoardConfigSignature(next);
+          return next;
+        });
         const targetIp = config.ip.trim();
         if (!targetIp) return;
         try {
@@ -1077,101 +1205,115 @@ export default function App() {
           curLocalNotif.enabled ||
           Boolean(curLocalNotif.musicEnabled) ||
           Object.values(curLocalNotif.apps).some(Boolean);
-        const remoteNotifConfigured = Boolean(d.notifConfigured);
-        const shouldSeedLocalNotifToBoard = !remoteNotifConfigured && localHasActiveNotif;
+        const boardSupportsNotifSsot = typeof d.notifConfigured === "boolean";
+        const remoteNotifConfigured = boardSupportsNotifSsot && Boolean(d.notifConfigured);
+        const shouldSeedLocalNotifToBoard =
+          boardSupportsNotifSsot &&
+          !remoteNotifConfigured &&
+          localHasActiveNotif &&
+          !hasSeededNotifOnceRef.current;
 
+        if (shouldSeedLocalNotifToBoard) {
+          hasSeededNotifOnceRef.current = true;
+        }
         if (remoteNotifConfigured || shouldSeedLocalNotifToBoard) {
           notifBoardConfiguredRef.current = true;
         }
 
-        // Se o celular já tinha alertas configurados antes da migração MBB, semeia na EEPROM automaticamente
         skipNextBoardSyncRef.current = !shouldSeedLocalNotifToBoard;
         lastKnownConfigRevRef.current = remoteRev;
         isConfigHydratedRef.current = true;
 
-        setConfig(prev => ({
-          ...prev,
-          ip: targetIp,
-          general: {
-            ...prev.general,
-            cycleInterval: typeof d.cycleDuration === "number" && d.cycleDuration >= 15 ? d.cycleDuration : prev.general.cycleInterval,
-            clockSlide: typeof d.clockSlide === "boolean" ? d.clockSlide : prev.general.clockSlide,
-            showSeconds: typeof d.showSeconds === "boolean" ? d.showSeconds : prev.general.showSeconds,
-            scrollSpeed: typeof d.scrollSpeed === "number" ? d.scrollSpeed : prev.general.scrollSpeed,
-            clockIcon: typeof d.clockIcon === "string" && d.clockIcon ? d.clockIcon : prev.general.clockIcon,
-            brightness: typeof d.brightness === "number" ? d.brightness : prev.general.brightness,
-            nightModeEnabled: typeof d.nightModeEnabled === "boolean" ? d.nightModeEnabled : prev.general.nightModeEnabled,
-            nightStartHour: typeof d.nightStartHour === "number" ? d.nightStartHour : prev.general.nightStartHour,
-            nightEndHour: typeof d.nightEndHour === "number" ? d.nightEndHour : prev.general.nightEndHour
-          },
-          weather: {
-            ...prev.weather,
-            enabled: typeof d.weatherEnabled === "boolean" ? d.weatherEnabled : prev.weather.enabled,
-            apiKey: typeof d.apiKey === "string" ? d.apiKey : prev.weather.apiKey,
-            lat: typeof d.lat === "string" ? d.lat : prev.weather.lat,
-            lon: typeof d.lon === "string" ? d.lon : prev.weather.lon,
-            cityNameOnly: typeof d.cityName === "string" ? d.cityName : prev.weather.cityNameOnly,
-            cityQuery:
-              typeof d.cityName === "string" && d.cityName
-                ? (d.cityName !== prev.weather.cityNameOnly || !prev.weather.cityQuery ? d.cityName : prev.weather.cityQuery)
-                : prev.weather.cityQuery,
-            showCity: typeof d.showCity === "boolean" ? d.showCity : prev.weather.showCity,
-            showTemp: typeof d.showTemp === "boolean" ? d.showTemp : prev.weather.showTemp,
-            showDesc: typeof d.showDesc === "boolean" ? d.showDesc : prev.weather.showDesc,
-            showMinMax: typeof d.showMinMax === "boolean" ? d.showMinMax : prev.weather.showMinMax
-          },
-          news: {
-            ...prev.news,
-            enabled: typeof d.newsEnabled === "boolean" ? d.newsEnabled : prev.news.enabled,
-            newsUpdateInterval: typeof d.newsInterval === "number" ? d.newsInterval : prev.news.newsUpdateInterval
-          },
-          phrases: {
-            ...prev.phrases,
-            enabled: typeof d.phrasesEnabled === "boolean" ? d.phrasesEnabled : prev.phrases.enabled,
-            randomOrder: typeof d.randomPhrases === "boolean" ? d.randomPhrases : prev.phrases.randomOrder,
-            list: remotePhrases
-          },
-          greetings: {
-            bomDia: {
-              enabled: Boolean(d.greetings?.bomDia?.enabled ?? prev.greetings.bomDia.enabled),
-              text: typeof d.greetings?.bomDia?.text === "string" ? d.greetings.bomDia.text : prev.greetings.bomDia.text
+        setConfig(prev => {
+          const nextConfig: typeof defaultConfig = {
+            ...prev,
+            ip: targetIp,
+            general: {
+              ...prev.general,
+              cycleInterval: typeof d.cycleDuration === "number" && d.cycleDuration >= 15 ? d.cycleDuration : prev.general.cycleInterval,
+              clockSlide: typeof d.clockSlide === "boolean" ? d.clockSlide : prev.general.clockSlide,
+              showSeconds: typeof d.showSeconds === "boolean" ? d.showSeconds : prev.general.showSeconds,
+              scrollSpeed: typeof d.scrollSpeed === "number" ? d.scrollSpeed : prev.general.scrollSpeed,
+              clockIcon: typeof d.clockIcon === "string" && d.clockIcon ? d.clockIcon : prev.general.clockIcon,
+              brightness: typeof d.brightness === "number" ? d.brightness : prev.general.brightness,
+              nightModeEnabled: typeof d.nightModeEnabled === "boolean" ? d.nightModeEnabled : prev.general.nightModeEnabled,
+              nightStartHour: typeof d.nightStartHour === "number" ? d.nightStartHour : prev.general.nightStartHour,
+              nightEndHour: typeof d.nightEndHour === "number" ? d.nightEndHour : prev.general.nightEndHour
             },
-            boaTarde: {
-              enabled: Boolean(d.greetings?.boaTarde?.enabled ?? prev.greetings.boaTarde.enabled),
-              text: typeof d.greetings?.boaTarde?.text === "string" ? d.greetings.boaTarde.text : prev.greetings.boaTarde.text
+            weather: {
+              ...prev.weather,
+              enabled: typeof d.weatherEnabled === "boolean" ? d.weatherEnabled : prev.weather.enabled,
+              apiKey: typeof d.apiKey === "string" ? d.apiKey : prev.weather.apiKey,
+              lat: typeof d.lat === "string" ? d.lat : prev.weather.lat,
+              lon: typeof d.lon === "string" ? d.lon : prev.weather.lon,
+              cityNameOnly: typeof d.cityName === "string" ? d.cityName : prev.weather.cityNameOnly,
+              cityQuery:
+                typeof d.cityName === "string" && d.cityName
+                  ? (d.cityName !== prev.weather.cityNameOnly || !prev.weather.cityQuery ? d.cityName : prev.weather.cityQuery)
+                  : prev.weather.cityQuery,
+              showCity: typeof d.showCity === "boolean" ? d.showCity : prev.weather.showCity,
+              showTemp: typeof d.showTemp === "boolean" ? d.showTemp : prev.weather.showTemp,
+              showDesc: typeof d.showDesc === "boolean" ? d.showDesc : prev.weather.showDesc,
+              showMinMax: typeof d.showMinMax === "boolean" ? d.showMinMax : prev.weather.showMinMax
             },
-            boaNoite: {
-              enabled: Boolean(d.greetings?.boaNoite?.enabled ?? prev.greetings.boaNoite.enabled),
-              text: typeof d.greetings?.boaNoite?.text === "string" ? d.greetings.boaNoite.text : prev.greetings.boaNoite.text
-            }
-          },
-          notif: remoteNotifConfigured
-            ? {
-                ...prev.notif,
-                enabled: typeof d.notifEnabled === "boolean" ? d.notifEnabled : prev.notif.enabled,
-                musicEnabled: typeof d.musicEnabled === "boolean" ? d.musicEnabled : prev.notif.musicEnabled,
-                apps: {
-                  "com.whatsapp": Boolean(d.notifApps?.["com.whatsapp"] ?? prev.notif.apps["com.whatsapp"]),
-                  sms: Boolean(d.notifApps?.["sms"] ?? prev.notif.apps["sms"]),
-                  gmail: Boolean(d.notifApps?.["gmail"] ?? prev.notif.apps["gmail"]),
-                  outlook: Boolean(d.notifApps?.["outlook"] ?? prev.notif.apps["outlook"]),
-                  territorios: Boolean(d.notifApps?.["territorios"] ?? prev.notif.apps["territorios"]),
-                  telegram: Boolean(d.notifApps?.["telegram"] ?? prev.notif.apps["telegram"]),
-                  ifood: Boolean(d.notifApps?.["ifood"] ?? prev.notif.apps["ifood"]),
-                  mercadolivre: Boolean(d.notifApps?.["mercadolivre"] ?? prev.notif.apps["mercadolivre"])
-                }
+            news: {
+              ...prev.news,
+              enabled: typeof d.newsEnabled === "boolean" ? d.newsEnabled : prev.news.enabled,
+              newsUpdateInterval: typeof d.newsInterval === "number" ? d.newsInterval : prev.news.newsUpdateInterval
+            },
+            phrases: {
+              ...prev.phrases,
+              enabled: typeof d.phrasesEnabled === "boolean" ? d.phrasesEnabled : prev.phrases.enabled,
+              randomOrder: typeof d.randomPhrases === "boolean" ? d.randomPhrases : prev.phrases.randomOrder,
+              list: remotePhrases
+            },
+            greetings: {
+              bomDia: {
+                enabled: Boolean(d.greetings?.bomDia?.enabled ?? prev.greetings.bomDia.enabled),
+                text: typeof d.greetings?.bomDia?.text === "string" ? d.greetings.bomDia.text : prev.greetings.bomDia.text
+              },
+              boaTarde: {
+                enabled: Boolean(d.greetings?.boaTarde?.enabled ?? prev.greetings.boaTarde.enabled),
+                text: typeof d.greetings?.boaTarde?.text === "string" ? d.greetings.boaTarde.text : prev.greetings.boaTarde.text
+              },
+              boaNoite: {
+                enabled: Boolean(d.greetings?.boaNoite?.enabled ?? prev.greetings.boaNoite.enabled),
+                text: typeof d.greetings?.boaNoite?.text === "string" ? d.greetings.boaNoite.text : prev.greetings.boaNoite.text
               }
-            : prev.notif,
-          jw: {
-            ...prev.jw,
-            dailyEnabled: typeof d.jwDailyEnabled === "boolean" ? d.jwDailyEnabled : prev.jw.dailyEnabled
-          }
-        }));
+            },
+            notif: remoteNotifConfigured
+              ? {
+                  ...prev.notif,
+                  enabled: typeof d.notifEnabled === "boolean" ? d.notifEnabled : prev.notif.enabled,
+                  musicEnabled: typeof d.musicEnabled === "boolean" ? d.musicEnabled : prev.notif.musicEnabled,
+                  apps: {
+                    "com.whatsapp": Boolean(d.notifApps?.["com.whatsapp"] ?? prev.notif.apps["com.whatsapp"]),
+                    sms: Boolean(d.notifApps?.["sms"] ?? prev.notif.apps["sms"]),
+                    gmail: Boolean(d.notifApps?.["gmail"] ?? prev.notif.apps["gmail"]),
+                    outlook: Boolean(d.notifApps?.["outlook"] ?? prev.notif.apps["outlook"]),
+                    territorios: Boolean(d.notifApps?.["territorios"] ?? prev.notif.apps["territorios"]),
+                    telegram: Boolean(d.notifApps?.["telegram"] ?? prev.notif.apps["telegram"]),
+                    ifood: Boolean(d.notifApps?.["ifood"] ?? prev.notif.apps["ifood"]),
+                    mercadolivre: Boolean(d.notifApps?.["mercadolivre"] ?? prev.notif.apps["mercadolivre"])
+                  }
+                }
+              : prev.notif,
+            jw: {
+              ...prev.jw,
+              dailyEnabled: typeof d.jwDailyEnabled === "boolean" ? d.jwDailyEnabled : prev.jw.dailyEnabled
+            }
+          };
+          lastSyncedSignatureRef.current = shouldSeedLocalNotifToBoard
+            ? ""
+            : buildBoardConfigSignature(nextConfig);
+          return nextConfig;
+        });
         return true;
       }
 
       if (res.status === 400) {
-        // Firmware legado (<2.0.0): bloqueia envio inicial automático para nunca zerar a placa ao conectar
+        // Firmware legado (<2.0.0): bloqueia envio inicial automático para não sobrescrever a placa
+        lastSyncedSignatureRef.current = buildBoardConfigSignature(configLatestRef.current);
         skipNextBoardSyncRef.current = true;
         isConfigHydratedRef.current = true;
       }
@@ -1185,16 +1327,57 @@ export default function App() {
     }
   }
 
-  // 2. Sincroniza as 5 abas com o ESP8266 apenas após hidratar da placa e quando o usuário alterar ajustes
+  // 2. Sincroniza as 5 abas com o ESP8266 somente quando a assinatura local divergir do estado da EEPROM
   useEffect(() => {
     if (connStatus !== 'success' || !isConfigHydratedRef.current) return;
     if (skipNextBoardSyncRef.current) {
       skipNextBoardSyncRef.current = false;
-      return;
     }
+    const currentSig = buildBoardConfigSignature(config);
+    if (currentSig === lastSyncedSignatureRef.current) return;
     const timeoutId = setTimeout(() => handleSyncToMatrix(), 800);
     return () => clearTimeout(timeoutId);
-  }, [connStatus, config.general, config.weather, config.news, config.phrases, config.greetings, config.notif, config.jw, jwDaily, jwDailyDate, jwNext, jwNextDate]);
+  }, [connStatus, config.general, config.weather, config.news, config.phrases, config.greetings, config.notif, config.jw]);
+
+  // 2B. Alimenta o Texto Diário via rota leve (update_jw) apenas se a placa ainda não tiver o texto da data atual
+  useEffect(() => {
+    if (connStatus !== 'success' || !isConfigHydratedRef.current || !config.jw.dailyEnabled) return;
+    const now = new Date();
+    const todayYmd = now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
+    if (!jwDaily || jwDailyDate !== todayYmd) return;
+    if (!boardStatus || (boardStatus.jwReady && boardStatus.jwDate === todayYmd)) return;
+    const targetIp = config.ip.trim();
+    if (!targetIp) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await platformHttp.post({
+          url: `http://${targetIp}/api/message`,
+          data: {
+            mode: "update_jw",
+            jwDailyEnabled: true,
+            jwDailyDate,
+            jwDailyText: jwDaily,
+            ...(jwNext && jwNextDate > todayYmd ? { jwNextDate, jwNextText: jwNext } : {})
+          },
+          connectTimeout: 6000,
+          readTimeout: 6000
+        });
+        if (res.status === 200) {
+          if (typeof res.data?.configRev === "number") {
+            lastKnownConfigRevRef.current = res.data.configRev;
+          }
+          if (isAndroidNative()) {
+            await Preferences.set({ key: 'matrix_jw_synced_board_ymd', value: String(jwDailyDate) });
+          }
+          fetchBoardStatus(targetIp);
+        }
+      } catch (err) {
+        console.warn("[JW Sync] Falha ao enviar update_jw silencioso:", err);
+      }
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [connStatus, config.ip, config.jw.dailyEnabled, jwDaily, jwDailyDate, jwNext, jwNextDate, boardStatus?.jwReady, boardStatus?.jwDate]);
 
   // 3. Conecta automaticamente no boot (no Android novo, sonda a rede para pular o OTG se a placa já estiver configurada)
   useEffect(() => {
@@ -1550,6 +1733,7 @@ export default function App() {
     if (connStatus !== 'success' || manualDisconnectRef.current || !isConfigHydratedRef.current) return;
     const targetIp = config.ip.trim();
     if (!targetIp) return;
+    lastSyncedSignatureRef.current = buildBoardConfigSignature(config);
     setTaskLog("Sincronizando configurações...");
     const hasAnyNotifToggle =
       notifBoardConfiguredRef.current ||
@@ -1607,10 +1791,12 @@ export default function App() {
         setTaskLog("Placa sincronizada!");
         setTimeout(() => fetchBoardStatus(targetIp), 2500);
       } else {
+        lastSyncedSignatureRef.current = "";
         setConnStatus('error');
         setTaskLog("Letreiro recusou sincronização.");
       }
     } catch {
+      lastSyncedSignatureRef.current = "";
       setConnStatus('error');
       setTaskLog("Letreiro offline no momento.");
     } finally { 
@@ -2739,26 +2925,43 @@ export default function App() {
         )}
 
         {/* ÁREA COM ROLAGEM E GESTOS DE SWIPE */}
-        <div className="no-scrollbar" 
-             onScroll={(e) => setIsScrolled((e.target as HTMLDivElement).scrollTop > 45)}
+        <div ref={scrollContainerRef}
+             className="no-scrollbar" 
+             onScroll={(e) => setIsScrolled((e.target as HTMLDivElement).scrollTop > (isDesktop ? 16 : 45))}
              onTouchStart={isDesktop ? undefined : onTouchStartEvent}
              onTouchMove={isDesktop ? undefined : onTouchMoveEvent}
              onTouchEnd={isDesktop ? undefined : onTouchEndEvent}
-             style={{ flex: 1, overflowX: "hidden", overflowY: "auto", padding: isDesktop ? "30px max(36px, calc((100% - 760px) / 2)) 44px" : "20px", paddingBottom: isDesktop ? "44px" : "100px", position: "relative", display: "flex", flexDirection: "column" }}>
+             style={{ flex: 1, overflowX: "hidden", overflowY: "auto", padding: isDesktop ? "0 max(36px, calc((100% - 760px) / 2)) 44px" : "20px", paddingBottom: isDesktop ? "44px" : "100px", position: "relative", display: "flex", flexDirection: "column" }}>
           
-          <div style={{ textAlign: "center", flexShrink: 0 }}>
-            <h1
-              onClick={handleDiagSecretTap}
-              style={{ fontSize: "26px", margin: "0 0 15px 0", color: t.textMain, fontWeight: "800", opacity: isScrolled ? 0 : 1, transform: isScrolled ? "scale(0.95)" : "scale(1)", transition: "all 0.3s ease", userSelect: "none", cursor: activeTab === "notifications" ? "pointer" : "default" }}
-            >
-              {TAB_INFO[activeTab].title}
-            </h1>
-          </div>
-          <div style={{ position: "sticky", top: "-21px", zIndex: 20, backgroundColor: isScrolled ? `${t.bgHeader}F2` : "transparent", backdropFilter: isScrolled ? "blur(10px)" : "none", margin: "-10px -20px 20px -20px", padding: "10px 20px", borderBottom: isScrolled ? `1px solid ${t.border}` : "1px solid transparent", transition: "all 0.3s ease", textAlign: "center" }}>
-            <p style={{ color: t.textSub, fontSize: "13px", margin: 0, fontWeight: isScrolled ? "700" : "400", transition: "all 0.3s ease" }}>
-              {TAB_INFO[activeTab].subtitle}
-            </p>
-          </div>
+          {isDesktop ? (
+            <div style={{ position: "sticky", top: 0, zIndex: 25, backgroundColor: isScrolled ? `${t.bgHeader}F5` : t.bgApp, backdropFilter: isScrolled ? "blur(12px)" : "none", margin: "0 -16px 22px -16px", padding: isScrolled ? "13px 24px" : "28px 24px 16px 24px", borderRadius: isScrolled ? "0 0 16px 16px" : "0px", borderBottom: isScrolled ? `1px solid ${t.border}` : "1px solid transparent", boxShadow: isScrolled ? "0 6px 20px rgba(0,0,0,0.07)" : "none", transition: "background-color 0.25s ease, padding 0.25s ease, box-shadow 0.25s ease", textAlign: "center", flexShrink: 0 }}>
+              <h1
+                onClick={handleDiagSecretTap}
+                style={{ fontSize: isScrolled ? "20px" : "26px", margin: isScrolled ? "0 0 3px 0" : "0 0 8px 0", color: isScrolled ? t.accent : t.textMain, fontWeight: "800", transition: "all 0.25s ease", userSelect: "none", cursor: activeTab === "notifications" ? "pointer" : "default" }}
+              >
+                {TAB_INFO[activeTab].title}
+              </h1>
+              <p style={{ color: t.textSub, fontSize: isScrolled ? "12px" : "13px", margin: 0, fontWeight: isScrolled ? "600" : "400", transition: "all 0.25s ease" }}>
+                {TAB_INFO[activeTab].subtitle}
+              </p>
+            </div>
+          ) : (
+            <>
+              <div style={{ textAlign: "center", flexShrink: 0 }}>
+                <h1
+                  onClick={handleDiagSecretTap}
+                  style={{ fontSize: "26px", margin: "0 0 15px 0", color: t.textMain, fontWeight: "800", opacity: isScrolled ? 0 : 1, transform: isScrolled ? "scale(0.95)" : "scale(1)", transition: "all 0.3s ease", userSelect: "none", cursor: activeTab === "notifications" ? "pointer" : "default" }}
+                >
+                  {TAB_INFO[activeTab].title}
+                </h1>
+              </div>
+              <div style={{ position: "sticky", top: "-21px", zIndex: 20, backgroundColor: isScrolled ? `${t.bgHeader}F2` : "transparent", backdropFilter: isScrolled ? "blur(10px)" : "none", margin: "-10px -20px 20px -20px", padding: "10px 20px", borderBottom: isScrolled ? `1px solid ${t.border}` : "1px solid transparent", transition: "all 0.3s ease", textAlign: "center" }}>
+                <p style={{ color: t.textSub, fontSize: "13px", margin: 0, fontWeight: isScrolled ? "700" : "400", transition: "all 0.3s ease" }}>
+                  {TAB_INFO[activeTab].subtitle}
+                </p>
+              </div>
+            </>
+          )}
 
           {activeTab === "weather" && (
             <div className={slideAnim} key="weather">
@@ -3585,7 +3788,7 @@ export default function App() {
         {/* MODAL AUTOMÁTICO DE PERMISSÃO / SERVIÇO ANDROID */}
         {showNotifPermModal && isAndroidNative() && (!notifDiag.granted || !notifDiag.connected) && (
           <div
-            onClick={() => { dismissedPermModalRef.current = true; setShowNotifPermModal(false); }}
+            onClick={dismissNotifPermModal}
             style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.8)", zIndex: 10002, display: "flex", justifyContent: "center", alignItems: "center", backdropFilter: "blur(6px)" }}
           >
             <div
@@ -3631,7 +3834,7 @@ export default function App() {
                 </button>
 
                 <button
-                  onClick={() => { dismissedPermModalRef.current = true; setShowNotifPermModal(false); }}
+                  onClick={dismissNotifPermModal}
                   style={{ width: "100%", padding: "11px", backgroundColor: "transparent", color: t.textMuted, border: "none", borderRadius: "10px", fontWeight: "700", fontSize: "12px" }}
                 >
                   Depois
@@ -3660,7 +3863,7 @@ export default function App() {
                   {updateState.type === 'available' && "Uma nova versão do Matrix Hub foi encontrada e está pronta para instalar."}
                   {updateState.type === 'downloading' && `Transferindo pacote (${updateState.downloadedMb} MB de ${updateState.totalMb} MB)...`}
                   {updateState.type === 'permission' && "Ative 'Permitir desta fonte' para o Matrix Hub nas configurações do Android e volte para concluir."}
-                  {updateState.type === 'installing' && "Confirme em 'Atualizar' na janela do Android para concluir a instalação."}
+                  {updateState.type === 'installing' && (isDesktop ? "Instalador iniciado! O aplicativo será atualizado em instantes." : "Confirme em 'Atualizar' na janela do Android para concluir a instalação.")}
                   {updateState.type === 'up-to-date' && `Você já está utilizando a versão mais recente (v${APP_VERSION}).`}
                   {updateState.type === 'error' && "Não foi possível concluir a atualização automática."}
                 </p>

@@ -316,7 +316,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void rebindNotificationServiceIfNeeded() {
-        // Aguarda 1s para nao derrubar o vinculo natural do Android na abertura do app
+        // Aciona o rebind leve em 300ms para reconectar durante a Splash Screen sem conflito
         mainRebindHandler.removeCallbacksAndMessages(null);
         mainRebindHandler.postDelayed(new Runnable() {
             @Override
@@ -330,7 +330,7 @@ public class MainActivity extends BridgeActivity {
                         NotificationListenerService.requestRebind(cn);
                         Log.d(TAG, "Gentle requestRebind enviado ao Android.");
                     }
-                    // So executa o ciclo pesado (disable/enable) se continuar desconectado apos 2.5s
+                    // So executa o ciclo pesado (disable/enable) se continuar desconectado apos 1.4s
                     mainRebindHandler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
@@ -340,12 +340,12 @@ public class MainActivity extends BridgeActivity {
                                 performStagedHardRebind(MainActivity.this, null);
                             }
                         }
-                    }, 2500L);
+                    }, 1400L);
                 } catch (Exception e) {
                     Log.e(TAG, "Falha ao verificar rebind do servico de notificacoes", e);
                 }
             }
-        }, 1000L);
+        }, 300L);
     }
 
     @CapacitorPlugin(name = "MatrixNative")

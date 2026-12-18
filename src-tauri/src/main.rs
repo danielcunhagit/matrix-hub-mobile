@@ -440,6 +440,7 @@ fn main() {
 
             let _tray = tauri::tray::TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("Matrix Hub 2.0 — Orquestrador IoT")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app: &tauri::AppHandle, event| {
@@ -454,12 +455,14 @@ fn main() {
                         match id {
                             "show" => {
                                 if let Some(window) = app.get_webview_window("main") {
+                                    let _ = window.unminimize();
                                     let _ = window.show();
                                     let _ = window.set_focus();
                                 }
                             }
                             "urgent" => {
                                 if let Some(window) = app.get_webview_window("main") {
+                                    let _ = window.unminimize();
                                     let _ = window.show();
                                     let _ = window.set_focus();
                                     let _ = window.emit("show-urgent-dialog", ());
@@ -478,6 +481,7 @@ fn main() {
                     } => {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.unminimize();
                             let _ = window.show();
                             let _ = window.set_focus();
                         }

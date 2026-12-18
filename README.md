@@ -1,4 +1,4 @@
-# 📟 Matrix Hub (`v2.0.0`) — Android & Windows Desktop
+# 📟 Matrix Hub (`v2.0.1`) — Android & Windows Desktop
 
 **Ecossistema IoT Multiplataforma de Orquestração em Tempo Real para Matrizes de LED (ESP8266 + MAX7219 8x64)**
 

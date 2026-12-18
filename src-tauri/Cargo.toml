@@ -1,6 +1,6 @@
 [package]
 name = "matrix_hub"
-version = "2.0.0"
+version = "2.0.1"
 description = "Matrix Hub 2.0 - Orquestrador IoT Multiplataforma"
 authors = ["Daniel Cunha"]
 edition = "2021"
